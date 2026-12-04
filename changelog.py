@@ -12,6 +12,14 @@ log (un descarte nuevo, un evento nuevo, un umbral con otro significado).
 
 CHANGES: list[dict] = [
     {
+        "id": "stt-server",
+        "date": "2026-12-04",
+        "what": "BACKEND=server (default): Whisper large-v3-turbo en la GPU del LLM server "
+                "(llm-server-rai-026/stt/, STT_SERVER_URLS) en vez de Groq; si no contesta, Groq "
+                "por STT_SERVER_RETRY_S. El evento `stt` lleva `stt_backend`, `server_ms`, `rtt_ms`. "
+                "Wake también con «che, rai» y «escuchame, rai».",
+    },
+    {
         "id": "grabacion-continua",
         "date": "2026-11-20",
         "what": "Graba todo lo que entra por el mic (también muteado) en data/recordings/ "

@@ -67,8 +67,18 @@ if MIC_MODE not in ("normal", "array"):
 if os.getenv("RESPEAKER_ENABLED", "").strip():
     warn("CONFIG", "RESPEAKER_ENABLED ya no se usa: elegí el mic con MIC_MODE=normal|array")
 
-# Backend STT: "local" (faster-whisper en CPU) o "groq" (Groq cloud API).
-BACKEND = "groq"
+# Backend STT: "server" (Whisper large-v3-turbo en la GPU del LLM server,
+# default desde 2026-12-04; si no contesta cae a Groq), "groq" (Groq cloud
+# API) o "local" (faster-whisper en CPU). Ver server_transcriber.py.
+BACKEND = _env_str("BACKEND", "server").lower()
+
+# --- Backend server (llm-server-rai-026/stt/) --------------------------------
+# URLs del servicio, se prueba en orden (Tailscale primero: la LAN del server
+# es DHCP y cambia). Si ninguna contesta, la frase va a Groq y las siguientes
+# también durante STT_SERVER_RETRY_S, sin esperar otro timeout.
+STT_SERVER_URLS = _env_list("STT_SERVER_URLS", ("http://100.104.86.8:8100",))
+STT_SERVER_TIMEOUT_S = _env_float("STT_SERVER_TIMEOUT_S", 3.0)
+STT_SERVER_RETRY_S = _env_float("STT_SERVER_RETRY_S", 30.0)
 
 # --- Backend local (faster-whisper) ------------------------------------------
 # Opciones: "tiny", "base", "small", "medium", "large-v3"
@@ -340,9 +350,14 @@ WAKE_MODE = _env_str("WAKE_MODE", "audio").lower()
 # Las de «o sea / oe / oi / ose» (2026-11-06): así transcribe Whisper el «oye»
 # dicho rápido («O sea, RAI», «Ose, RAI») y en esos casos el spotter a veces no
 # disparaba. Todas las palabras están en el vocabulario del modelo chico.
+# «che, rai» y «escuchame, rai» (2026-12-04): «che», «escuchame» y
+# «escúchame» están en el vocabulario del modelo chico (verificado).
 WAKE_PHRASES = _env_list("WAKE_PHRASES", ("oye rai", "oye ray", "oye rey",
                                           "o sea rai", "o sea ray", "oe ray",
-                                          "oi ray", "ose ray"))
+                                          "oi ray", "ose ray",
+                                          "che rai", "che ray", "che rey",
+                                          "escuchame rai", "escuchame ray",
+                                          "escúchame rai", "escúchame ray"))
 # Arranque por voz (launch_request.py): con el robot prendido pero el stack
 # sin levantar, estas frases le piden al launcher de la Jetson
 # (orchestrator/launcher.py, LAUNCHER_PORT) que corra start_orchestrator.sh.

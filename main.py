@@ -77,12 +77,14 @@ from vad import VoiceActivityDetector
 from wake_clips import WakeClips
 from wake_word import WakeWord, normalize
 
-if BACKEND == "groq":
+if BACKEND == "server":
+    from server_transcriber import ServerTranscriber as Transcriber
+elif BACKEND == "groq":
     from groq_transcriber import GroqTranscriber as Transcriber
 elif BACKEND == "local":
     from transcriber import Transcriber
 else:
-    raise ValueError(f"Unknown BACKEND: {BACKEND!r} (expected 'local' or 'groq')")
+    raise ValueError(f"Unknown BACKEND: {BACKEND!r} (expected 'server', 'groq' or 'local')")
 
 Target_IP = "192.168.68.60"
 
@@ -1084,7 +1086,7 @@ def main() -> None:
           voices=[v.label for v in speaker.known_voices()], heartbeat_s=HEARTBEAT_S,
           max_queue_age_s=MAX_QUEUE_AGE_S, boot_uptime_s=boot_uptime_s, changes=CHANGES)
     # Con qué se midió (métricas perf-*: R-AI-026/observability/PERF.md).
-    perf("config", backend=BACKEND, stt_model=GROQ_MODEL if BACKEND == "groq" else None,
+    perf("config", backend=BACKEND, stt_model=(GROQ_MODEL if BACKEND == "groq" else "whisper-large-v3-turbo@server" if BACKEND == "server" else None),
          wake_mode=WAKE_MODE if WAKE_WORD_ENABLED else "off", spotter=spotter is not None,
          vad_engine=vad.engine, mic_mode=MIC_MODE, speaker=speaker.enabled,
          spk_sim_new=SPEAKER_MIN_SIMILARITY_NEW, spk_sim_known=SPEAKER_MIN_SIMILARITY_KNOWN,

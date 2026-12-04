@@ -1,8 +1,9 @@
 # RAI26 — STT de la Raspberry Pi
 
 Oído del robot RAI-026: corre en una **Raspberry Pi 5** con el **ReSpeaker USB
-Mic Array v2.0**, espera la wake word («oye rai»), transcribe lo que se le dice
-(Groq `whisper-large-v3-turbo` por default, o faster-whisper local), filtra
+Mic Array v2.0**, espera la wake word («oye rai», «che, rai», «escuchame, rai»),
+transcribe lo que se le dice (Whisper large-v3-turbo en la GPU del LLM server
+por default, con Groq de respaldo; o faster-whisper local), filtra
 voces ajenas (verificación de hablante + foco por dirección) y manda el texto
 al **orquestador de la Jetson** (`R-AI-026/orchestrator`, TCP :9000). La Pi no
 tiene parlante: todo lo que el robot dice sale por la Jetson.
@@ -23,7 +24,7 @@ mic → audio_capture / respeaker → vad (+ silero) → wake_spotter / wake_wor
 | `wake_spotter.py`, `wake_word.py` | Wake word por audio (Vosk) o sobre el texto; órdenes de corte y de freno |
 | `wake_clips.py` | Clips de audio de wakes y frases dormido para ajustar el spotter |
 | `speaker_id.py`, `speaker_memory.py`, `mix_trim.py` | Huella de voz, memoria de voces y recorte de frases mezcladas |
-| `transcriber.py`, `groq_transcriber.py` | Backends de STT (`BACKEND` en `config.py`) |
+| `server_transcriber.py`, `groq_transcriber.py`, `transcriber.py` | Backends de STT (`BACKEND`: `server` default, `groq`, `local`) |
 | `ctrl_server.py`, `launch_request.py` | Mute del mic desde el orquestador; «rai, arriba» / «rai, reinicia» |
 | `battery.py`, `mic_level.py`, `calibrate.py` | Alimentación, nivel del mic y calibración |
 | `log.py`, `log_report.py`, `changelog.py` | Log persistente en `logs/` y su reporte |
@@ -100,9 +101,24 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-## 4. Whisper model (local backend only)
+## 4. Backend de STT
 
-Skip this step if you'll use the Groq backend (the default in `config.py`).
+**Default: `BACKEND=server`** (2026-12-04). La Pi manda el WAV de cada frase al
+servicio `stt/` del LLM server (`llm-server-rai-026/stt/`, Whisper
+large-v3-turbo en su GPU, misma API que Groq) en `STT_SERVER_URLS` (default
+`http://100.104.86.8:8100`, Tailscale; varias separadas por coma). Si no
+contesta en `STT_SERVER_TIMEOUT_S` (3 s), esa frase va a **Groq** y las
+siguientes también durante `STT_SERVER_RETRY_S` (30 s): con el server caído el
+robot sigue escuchando. El evento `stt` del log dice cuál se usó
+(`stt_backend`). Por qué: en las grabaciones reales del robot se equivoca en la
+mitad de palabras que Groq (9 % vs 16,5 %) y contesta en ~0,1 s en vez de
+~0,7 s (`llm-server-rai-026/docs/AUDIO_BENCHMARK_2026-12.md`).
+`GROQ_API_KEY` sigue haciendo falta para el respaldo.
+
+`BACKEND=groq` usa sólo Groq; `BACKEND=local`, faster-whisper en la CPU de la
+Pi (abajo).
+
+### Whisper local en la Pi (`BACKEND=local`)
 
 Download the four files for the desired model size into `models/faster-whisper-<size>/` — Example for `small`:
 
@@ -299,7 +315,7 @@ AUDIO_INPUT_DEVICE=
 EOF
 ```
 
-`GROQ_API_KEY` is only required when `BACKEND = "groq"`.
+`GROQ_API_KEY` is required for `BACKEND = "groq"` and as the fallback of `BACKEND = "server"`.
 
 `ORCHESTRATOR_IP` acepta varias IPs separadas por coma (ej. LAN y Tailscale:
 `ORCHESTRATOR_IP=192.168.1.90,100.115.140.11`). Se usa la última que anduvo;
@@ -592,10 +608,11 @@ El robot descarta todo hasta que alguien lo llama. Hay dos modos (`WAKE_MODE`):
 
 Como un celular con Siri: un detector chico corre **siempre** sobre el audio
 ([`wake_spotter.py`](wake_spotter.py), Vosk con gramática cerrada), y mientras
-el robot duerme **no se manda nada a Groq**. Al reconocer "oye rai" la Pi le
+el robot duerme **no se transcribe nada**. Al reconocer "oye rai" (o «che,
+rai», «escuchame, rai», 2026-12-04) la Pi le
 avisa al orquestador (`@@event:awake`) y el robot contesta **«Sí, dime»** por
 el parlante de la Jetson (frase pre-generada, ~0.6 s; la Pi está muteada
-mientras suena). Recién ahí las frases van a Groq.
+mientras suena). Recién ahí las frases se transcriben (server o Groq).
 
 ```
 >>> ¿viste el partido de ayer?
