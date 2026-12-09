@@ -358,7 +358,7 @@ class VoiceActivityDetector:
 
     def open_audio(self) -> np.ndarray | None:
         """Audio de la utterance ABIERTA hasta ahora (None si no hay). Lo usa
-        main.py al oír «oye rai» para fijar la huella de voz (speaker_id.py)."""
+        main.py al oír «oye rai» para guardar el clip del wake (wake_clips.py)."""
         if not self._in_speech:
             return None
         samples = np.frombuffer(b"".join(self._utterance), dtype=np.int16)

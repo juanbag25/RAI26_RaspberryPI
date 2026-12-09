@@ -25,7 +25,6 @@ import os
 import sys
 import time
 
-import numpy as np
 import soundfile as sf
 
 from config import FRAME_MS, SAMPLE_RATE

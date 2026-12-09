@@ -71,7 +71,7 @@ Tests: `tests/test_wake_name.py` y casos nuevos en `tests/test_perf.py`.
 ~0,1 s de STT), y la sesión de grabación de la fase 5 para ver cuánto más lejos
 llega.
 
-## Fase 2 — Sacar lo que limita después del wake
+## Fase 2 — Sacar lo que limita después del wake (hecha 2026-12-05, sin probar en el robot)
 
 - Borrar `speaker_id.py`, `speaker_memory.py`, `mix_trim.py` y sus knobs;
   `sherpa-onnx` fuera de `requirements.txt`.
@@ -79,6 +79,13 @@ llega.
 - El traspaso «otro oye rai lejano» (`traspaso_lejano`) deja de filtrar por
   nivel: un llamado por nombre siempre toma el robot.
 - Código del ReSpeaker/DoA: queda, apagado (`MIC_MODE=normal`).
+
+**Hecho:** todo lo de arriba (atención por nivel sacada directo, sin pasar
+por 0). Si el `.env` de la Pi sigue pisando `SPEAKER_*`, `MIX_TRIM_*` o
+`ATTENTION_*`, avisa al arrancar. En la Pi se pueden borrar
+`models/nemo_en_titanet_small.onnx` y `data/speakers/`. Las métricas
+`pi.utterance` pierden `spk_ms`, `spk_wait_ms` y `trimmed` (ver
+`R-AI-026/observability/PERF.md`).
 
 ## Fase 3 — Bajar o sacar los umbrales de nivel
 

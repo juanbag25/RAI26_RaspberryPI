@@ -24,14 +24,10 @@ ventana y una acción callada la dejaba vencer a mitad del movimiento.
 `sleep` (también «rai, silencio» -> SLEEP del orquestador) la cierra ya. Tras mandar una orden se espera hasta REPLY_WAIT_S a que el robot
 empiece a contestar (`await_reply`), así la latencia del LLM no lo duerme.
 
-Atención: despertarse no es "escuchar todo lo que pase el VAD durante N
-segundos" sino "prestarle atención a QUIEN me llamó". Con el ReSpeaker eso lo
-decide la DIRECCIÓN (doa.py, en main.py). Sin array queda un criterio de
-NIVEL: mientras dure la ventana sólo se aceptan frases que lleguen a
-referencia × ratio (`accepts_level`, consultado por main.py ANTES de
-transcribir). La referencia NO es el volumen del «oye rai» — la gente lo dice
-fuerte y después baja la voz para la instrucción — sino la primera frase
-aceptada después del wake, y la sigue con una EMA.
+Despierto se atiende todo lo que pase el VAD durante la ventana. Hasta
+2026-12-05 además se exigía un NIVEL relativo a quien lo llamó (atención por
+nivel); se sacó porque cortaba a quien le habla de lejos. Con el ReSpeaker la
+DIRECCIÓN (doa.py, en main.py) sigue filtrando.
 
 Cada wake (también uno nuevo estando ya despierto: otra persona toma el foco)
 incrementa `wake_seq`; main.py lo usa para avisarle al orquestador, que
@@ -44,10 +40,8 @@ import threading
 import time
 import unicodedata
 
-from log import dim, drop, fmt, ok
+from log import dim, drop, ok
 from config import (
-    ATTENTION_FOLLOW_ALPHA,
-    ATTENTION_LEVEL_RATIO,
     BUSY_TIMEOUT_S,
     MUTE_TIMEOUT_S,
     REPLY_WAIT_S,
@@ -97,18 +91,13 @@ def normalize(text: str) -> str:
 class WakeWord:
     """Estado despierto/dormido + extracción del texto útil de cada frase."""
 
-    def __init__(self, level_ratio: float = ATTENTION_LEVEL_RATIO) -> None:
+    def __init__(self) -> None:
         self._words = {normalize(w) for w in WAKE_WORDS if normalize(w)}
         self._lock = threading.Lock()
         self._awake_until = 0.0
         # Pausas de la ventana: motivo ("speak", "busy") -> tope (monotonic).
         # Con alguna activa está despierto aunque _awake_until haya pasado.
         self._pauses: dict[str, float] = {}
-        # Nivel (p90 RMS) de la voz a la que le estamos prestando atención.
-        # 0 = todavía sin referencia (recién despierto): la toma de la primera
-        # frase aceptada.
-        self._focus_level = 0.0
-        self._level_ratio = level_ratio
         # Wakes que hay que anunciar (cada uno -> evento `awake`).
         self._wake_seq = 0
         # Todos los wakes, anunciados o no (main.py: ¿esta frase despertó?).
@@ -211,13 +200,11 @@ class WakeWord:
         with self._lock:
             self._awake_until = time.monotonic() + WAKE_WINDOW_S
 
-    def _wake_new(self, level: float = 0.0, *, announce: bool = True) -> None:
-        """Wake nuevo: ventana nueva y referencia de nivel reiniciada (0 = la
-        toma la próxima frase aceptada). `announce`: contarlo en `wake_seq`
-        para que el orquestador conteste «Sí, dime»."""
+    def _wake_new(self, *, announce: bool = True) -> None:
+        """Wake nuevo: ventana nueva. `announce`: contarlo en `wake_seq` para
+        que el orquestador conteste «Sí, dime»."""
         with self._lock:
             self._awake_until = time.monotonic() + WAKE_WINDOW_S
-            self._focus_level = max(0.0, level)
             self._wakes += 1
             if announce:
                 self._wake_seq += 1
@@ -232,22 +219,10 @@ class WakeWord:
         with self._lock:
             return self._wakes
 
-    def _follow(self, level: float) -> None:
-        """La persona se movió un poco: la referencia la sigue (EMA)."""
-        if level <= 0:
-            return
-        with self._lock:
-            if self._focus_level <= 0:
-                self._focus_level = level
-            else:
-                self._focus_level = ((1.0 - ATTENTION_FOLLOW_ALPHA) * self._focus_level
-                                     + ATTENTION_FOLLOW_ALPHA * level)
-
     def wake_from_audio(self, *, announce: bool = True) -> None:
         """El spotter de audio (wake_spotter.py) reconoció la frase de wake.
 
-        Abre (o reinicia) la ventana. La referencia de nivel queda vacía: el
-        «oye rai» suele decirse más fuerte que la instrucción que sigue.
+        Abre (o reinicia) la ventana.
         `announce=False`: el «Sí, dime» lo decide main.py un instante después
         (si la persona siguió hablando, no hace falta) con `announce()`.
         """
@@ -263,32 +238,7 @@ class WakeWord:
     def sleep(self) -> None:
         with self._lock:
             self._awake_until = 0.0
-            self._focus_level = 0.0
             self._pauses.clear()
-
-    def focus_level(self) -> float:
-        with self._lock:
-            return self._focus_level
-
-    def min_level(self) -> float:
-        """Nivel mínimo que hoy le exigimos a una frase para atenderla
-        (0 = sin exigencia: dormido, o atención desactivada)."""
-        if self._level_ratio <= 0 or not WAKE_WORD_ENABLED or not self.is_awake():
-            return 0.0
-        return self.focus_level() * self._level_ratio
-
-    def accepts_level(self, level: float) -> bool:
-        """¿Vale la pena transcribir una utterance de este nivel?
-
-        Dormido o sin referencia todavía: sí. Despierto: sólo si llega a la
-        referencia (frases anteriores de esta conversación) × ratio.
-        """
-        minimum = self.min_level()
-        if level >= minimum:
-            return True
-        drop("WAKE", "más flojo que quien me llamó", nivel=level, minimo=minimum,
-             foco=self.focus_level())
-        return False
 
     # -- filtro ---------------------------------------------------------------
 
@@ -396,11 +346,9 @@ class WakeWord:
             return text.strip()
         return " ".join(text.split()[owners[cut] + 1:]).lstrip(" ,.;:-—").strip()
 
-    def filter(self, text: str, level: float = 0.0) -> str | None:
+    def filter(self, text: str) -> str | None:
         """Qué mandarle al orquestador para esta transcripción.
 
-        `level` es el nivel (p90 RMS) de la utterance de donde salió `text`:
-        fija el foco de atención al despertar y lo actualiza mientras dura.
         Devuelve el texto a enviar, o None si hay que ignorar la frase.
         Cuando la frase es sólo el nombre, devuelve WAKE_ACK_TEXT (o None si
         está vacío: despierta en silencio).
@@ -419,9 +367,7 @@ class WakeWord:
         if index is None:
             if self.is_awake():
                 self._renew()  # sigue la conversación: renueva la ventana
-                self._follow(level)
-                dim("WAKE", f"sigue la charla, ventana +{WAKE_WINDOW_S:.0f}s "
-                    + fmt(foco=self.focus_level()))
+                dim("WAKE", f"sigue la charla, ventana +{WAKE_WINDOW_S:.0f}s")
                 return text
             drop("WAKE", "dormido y no dijo mi nombre", texto=f"«{text}»")
             return None
@@ -433,15 +379,13 @@ class WakeWord:
             # Nombre al final: «Saludá, RAI» / «Parate, RAI». La orden es lo
             # de antes (antes se tiraba y sólo despertaba, 2026-11-06).
             rest = self._before_name(text, words, owners, index)
-        # Despierta y se engancha al nivel de esta frase (trae la instrucción).
-        # El «Sí, dime» sólo si vino el nombre solo: con instrucción, la
+        # Despierta. El «Sí, dime» sólo si vino el nombre solo: con instrucción, la
         # respuesta del robot ya es la confirmación (y un `awake` llegando
         # después del texto lo descartaría en el orquestador).
-        self._wake_new(level, announce=not rest)
+        self._wake_new(announce=not rest)
         if not rest:
             ok("WAKE", f"DESPIERTO por «{text}», sin instrucción"
                + (f", mando ack «{WAKE_ACK_TEXT}»" if WAKE_ACK_TEXT else ""))
             return WAKE_ACK_TEXT or None
-        ok("WAKE", f"DESPIERTO por «{text}» "
-           + fmt(foco=self.focus_level(), minimo=self.min_level()))
+        ok("WAKE", f"DESPIERTO por «{text}»")
         return rest

@@ -10,7 +10,7 @@ tiene parlante: todo lo que el robot dice sale por la Jetson.
 
 ```
 mic → audio_capture / respeaker → vad (+ silero) → wake_spotter / wake_word
-    → speaker_id (+ speaker_memory) → transcriber | groq_transcriber
+    → transcriber | server_transcriber | groq_transcriber
     → main.py ──texto──► orquestador (Jetson :9000)
                 ◄─SPEAK_START/END── (ctrl_server :9001, mutea el mic)
 ```
@@ -23,7 +23,7 @@ mic → audio_capture / respeaker → vad (+ silero) → wake_spotter / wake_wor
 | `vad.py`, `silero_vad.py` | Detección de voz y corte de frases |
 | `wake_spotter.py`, `wake_word.py` | Wake word por audio (Vosk) o sobre el texto; órdenes de corte y de freno |
 | `wake_clips.py` | Clips de audio de wakes y frases dormido para ajustar el spotter |
-| `speaker_id.py`, `speaker_memory.py`, `mix_trim.py` | Huella de voz, memoria de voces y recorte de frases mezcladas |
+| `replay.py` | Pasa grabaciones por el VAD/spotter de la Pi con otras variables (benchmarks) |
 | `server_transcriber.py`, `groq_transcriber.py`, `transcriber.py` | Backends de STT (`BACKEND`: `server` default, `groq`, `local`) |
 | `ctrl_server.py`, `launch_request.py` | Mute del mic desde el orquestador; «rai, arriba» / «rai, reinicia» |
 | `battery.py`, `mic_level.py`, `calibrate.py` | Alimentación, nivel del mic y calibración |
@@ -33,8 +33,7 @@ mic → audio_capture / respeaker → vad (+ silero) → wake_spotter / wake_wor
 | `99-respeaker.rules` | Regla udev para usar el array sin root |
 
 Carpetas locales (gitignored, se crean en la Pi): `.venv/`, `.env`,
-`models/` (Whisper / Vosk / Silero / speaker), `data/speakers/` (memoria de
-voces), `data/wake_clips/` (clips del wake) y `logs/`.
+`models/` (Whisper / Vosk / Silero), `data/wake_clips/` (clips del wake) y `logs/`.
 
 ## Hardware
 
@@ -173,135 +172,15 @@ lo fuerza. El log de arranque dice cuál usa: `VAD filtro: voz=silero>=0.5 ...`.
 `SILERO_THRESHOLD` (0.5): bajalo si se come el principio de frases dichas
 bajo, subilo si todavía abre con ruido.
 
-## 4d. Verificación de hablante (huella de voz)
+## 4d. Sin huella de voz (desde 2026-12-05)
 
-Despierto, el robot sólo transcribe la **misma voz que dijo «oye rai»**
-([`speaker_id.py`](speaker_id.py)). Resuelve lo que el umbral de nivel no
-puede: alguien que habla bajo cerca y alguien que habla fuerte de lejos llegan
-con el mismo RMS, pero no con la misma voz. Corre local (sherpa-onnx +
-TitaNet-small, ~40 MB) en paralelo con Groq, así que no suma latencia.
-
-```bash
-cd ~/RAI26_RaspberryPI
-pip install sherpa-onnx        # ya está en requirements.txt
-curl -L -o models/nemo_en_titanet_small.onnx \
-  https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/nemo_en_titanet_small.onnx
-```
-
-(Sí, el tag del release dice `recongition`.) Si falta el modelo o
-sherpa-onnx, `main.py` avisa y sigue sin verificación.
-
-Cómo decide: la frase del «oye rai» es la referencia; cada frase siguiente se
-compara (similitud coseno) y por debajo del umbral se descarta
-(`SPK ✗ DESCARTADO otra voz sim=... minimo=...`). El umbral es **dinámico**:
-depende de cuánto conoce la voz de quien lo llamó (segundos de voz del perfil
-en la memoria de voces, ver abajo). Voz nueva o que apenas conoce:
-`SPEAKER_MIN_SIMILARITY_NEW` (0.12); con `SPEAKER_KNOWN_S` (120 s) o más de
-perfil: `SPEAKER_MIN_SIMILARITY_KNOWN` (0.30); en el medio, lineal (60 s →
-0.21). Con `SPEAKER_MEMORY=observe|off` siempre es el de voz nueva. Las frases aceptadas se suman
-a la referencia (hasta 8 s), así que mejora con la charla. Frases de menos de
-0.7 s ("sí", "no") no se comparan. Al dormirse se olvida.
-
-Calibrar en el lugar real:
-
-```bash
-python speaker_id.py
-```
-
-La primera frase es la referencia (decí «oye rai»). Después hablá vos varias
-veces, también bajito y de más lejos, y que hable otra persona. Imprime la
-similitud de cada frase contra una referencia nueva (umbral
-`SPEAKER_MIN_SIMILARITY_NEW`), que debería quedar entre tu mínimo y el máximo
-de la otra persona. En LibriSpeech (audio limpio, 10 personas) con
-0.35 se aceptaron 44 de 45 frases propias y 2 de 45 ajenas. Con el mic real y
-ruido del robot, a medir.
-
-Con esto activo se puede **bajar el umbral de nivel** (`NEAR_RMS_THRESHOLD`)
-para que no te corte cuando hablás bajo: las voces de fondo que pasen el nivel
-las frena la huella.
-
-### Memoria de voces (aprende sola, sin enrolamiento)
-
-Cada conversación (de «oye rai» a dormirse) es de una sola persona: la
-verificación descarta las demás voces. Al dormirse, el robot aprende la huella
-de esa sesión y la guarda en la Pi ([`speaker_memory.py`](speaker_memory.py)):
-
-- Se parece a una voz guardada (sim ≥ `SPEAKER_MERGE_SIM`, 0.6): refuerza ese
-  perfil. `SPK ✓ aprendí: sesión de 12s = voz_3 sim=0.91`
-- No se parece a ninguna (< `SPEAKER_NEW_SIM`, 0.3): voz nueva `voz_N`.
-- En el medio: duda, queda pendiente. Si se juntan 3 sesiones en duda
-  parecidas entre sí, es alguien de voz parecida a otra persona conocida y se
-  crea su voz.
-- Sólo aprende de sesiones con ≥ 6 s de voz bien verificada (la frase del wake
-  y las aceptadas con sim ≥ 0.5).
-
-Al despertar, si el «oye rai» coincide con una voz guardada
-(`SPK ✓ te reconozco: voz_3`), la conversación arranca con su perfil y no
-sólo con ~1 s de audio: la primera orden ya se compara contra una huella
-buena. El perfil sólo suma aceptaciones: una frase pasa si se parece a la
-sesión o a la sesión + perfil.
-
-Se guarda en `data/speakers/<MIC_MODE>_<modelo>/` (fuera de git): huellas de
-192 números por voz y por sesión, nunca audio (unos KB por persona). Mic o
-modelo distinto = memoria aparte (no son comparables). Voces vistas una sola
-vez y no vueltas a ver en 30 días se borran solas.
-
-```bash
-python speaker_id.py --voices             # voces, pares parecidos, últimas decisiones
-python speaker_id.py --rename voz_3 ivan  # ponerle nombre
-python speaker_id.py --forget voz_3       # borrar una
-python speaker_id.py --forget             # borrar todo
-```
-
-¿Está aprendiendo bien? En `--voices`: una persona tendría que ser una sola
-voz (si dos voces tuyas aparecen como par parecido, sim > 0.3, se partió), y
-los «al despertar: voz_X» tendrían que coincidir con la voz final de cada
-sesión (si no, avisa con `SPK ! al despertar la reconocí como...`).
-`SPEAKER_MEMORY=observe` aprende y loguea pero no usa los perfiles para
-decidir; `off` la apaga.
-
-Simulación en LibriSpeech (9 personas, 60 conversaciones con voces ajenas
-intercaladas): 9 voces aprendidas, ninguna mezcla dos personas, y desde la
-segunda sesión de cada uno el «oye rai» se reconoce en 49 de 51 wakes. Con el
-mic real, en español y con ruido, a medir.
-
-### Frases mezcladas: dos personas a la vez (experimental)
-
-El VAD no separa voces. Si alguien se mete mientras le hablan al robot, todo
-cae en la misma frase, y la dirección y la huella de voz la juzgan **entera**.
-Las lecturas de DoA se reparten y la huella sale intermedia, así que se tira
-todo aunque una parte la haya dicho quien llamó.
-
-Con `MIX_TRIM_ENABLED=1` ([`mix_trim.py`](mix_trim.py)), una frase rechazada
-por dirección (`fuera de foco`) o por voz (`otra voz`) se juzga en tramos de
-0.5 s. Por cada tramo se mira la dirección y la huella en ventanas de 1 s
-contra quien llamó. Se conservan los tramos que no son claramente de otro, se
-verifica de nuevo lo que quedó, y sólo eso va a Whisper. Si toda la frase era
-de otro, sale el descarte de siempre en una línea. El bloque `MIX` aparece
-sólo cuando hubo mezcla:
-
-```
-MIX   ✂ frase mezclada (otra voz sim=0.22): conservo 2.0 de 3.5 s  [cómputo 0.31 s]
-        voz  ███▒▒·██   █ quien llamó  ▒ otra  ? sin dato  · pausa  (0.5 s/casilla)
-        dir  ███▒▒·██   █ en foco 32°  ▒ fuera
-        uso  ███───██
-        saqué 1.5–2.5 s: otra voz (sim 0.05–0.20) y otra dirección (205°)
-        lo que quedó vs quien llamó: sim 0.48 (mínimo 0.35)
-        la frase entera decía: «prendé la luz che viste el partido»
-STT   · «prendé la luz» (0.61s, confianza=0.92)  [recortada 2.0/3.5 s]
-```
-
-Si hubo mezcla pero no alcanza (quedó menos de `MIX_TRIM_MIN_KEEP_S`, o lo
-conservado tampoco se parece), sale el mismo bloque como `MIX ✗ DESCARTADO`.
-Lo recortado no se suma a la referencia de voz. Lo que las dos personas dicen
-exactamente a la vez no se separa: se rescatan los pedazos donde habla una
-sola.
-
-Ajustes: `MIX_TRIM_MIN_SIM` (0.30, similitud por ventana de 1 s; mirá en el
-bloque las `sim` de tus tramos y las de la otra persona),
-`MIX_TRIM_MIN_KEEP_S` (0.8), `MIX_TRIM_SEG_S`, `MIX_TRIM_WIN_S`,
-`MIX_TRIM_PAD_S`. `python log_report.py` resume cuántas se recortaron y
-cuánto tarda el cómputo en la Pi (sólo corre en frases ya rechazadas).
+Hubo verificación de hablante (TitaNet, `speaker_id.py`), memoria de voces y
+recorte de frases mezcladas (`mix_trim.py`): se sacaron porque con el umbral
+que no cortaba a nadie (0.12) casi no rechazaban y complicaban todo, y al
+robot le habla mucha gente distinta. Quién le habla lo decide el wake por
+nombre (ver «Wake word») y, a futuro, un puntaje en el server
+(`PLAN_ESCUCHA_A_DISTANCIA.md`). `models/nemo_en_titanet_small.onnx` y
+`data/speakers/` de la Pi se pueden borrar.
 
 ## 5. Configure the `.env`
 
@@ -428,11 +307,8 @@ frase lo esté. Una frase con menos de `DOA_MIN_SAMPLES` lecturas no se juzga
 (se acepta).
 
 - **Traspaso**: otro «oye rai» estando despierto pasa el foco a quien lo dijo
-  (el robot contesta «Sí, dime» de nuevo), siempre que suene cerca (filtro de
-  cercanía general) o venga del foco actual. Un «rai» lejano no se lo roba.
-- **No hace falta hablar tan fuerte como el «oye rai»**: con el array no hay
-  exigencia de nivel relativa al wake (`ATTENTION_LEVEL_RATIO_ARRAY=0`); sin
-  array, la referencia es la primera instrucción, no el wake.
+  (el robot contesta «Sí, dime» de nuevo), suene cerca o lejos: el nombre es
+  100 % para él (hasta 2026-12-05 uno lejano se rechazaba).
 - **Ruido propio del robot**: los ventiladores y motores están fijos respecto
   del array. Frases que vienen mayormente de `DOA_BLOCKED_SECTORS` se
   descartan siempre (y no despiertan).
@@ -607,12 +483,20 @@ El robot descarta todo hasta que alguien lo llama. Hay dos modos (`WAKE_MODE`):
 ### Modo `audio` (default): spotter local + «Sí, dime»
 
 Como un celular con Siri: un detector chico corre **siempre** sobre el audio
-([`wake_spotter.py`](wake_spotter.py), Vosk con gramática cerrada), y mientras
-el robot duerme **no se transcribe nada**. Al reconocer "oye rai" (o «che,
+([`wake_spotter.py`](wake_spotter.py), Vosk con gramática cerrada). Al reconocer "oye rai" (o «che,
 rai», «escuchame, rai», 2026-12-04) la Pi le
 avisa al orquestador (`@@event:awake`) y el robot contesta **«Sí, dime»** por
 el parlante de la Jetson (frase pre-generada, ~0.6 s; la Pi está muteada
-mientras suena). Recién ahí las frases se transcriben (server o Groq).
+mientras suena).
+
+**Wake por nombre también dormido** (desde 2026-12-05, `ASLEEP_STT=server`):
+Vosk (modelo chico) es lo primero que falla de lejos, así que dormido cada
+frase que pasa el VAD también va a Whisper en el server (nunca a Groq: si el
+server no anda, dormido queda sólo Vosk) y, si **llama** a RAI por su nombre,
+lo despierta como si fuera el «oye rai». Ver «Modo `text`» para qué cuenta
+como llamado. Log: `WAKE … me llamaron por el nombre sin que lo oyera el
+spotter`; outcomes `dormido` (sin nombre) y `nombre_dudoso` (Whisper inseguro,
+`NAME_WAKE_MIN_LOGPROB`).
 
 ```
 >>> ¿viste el partido de ayer?
@@ -684,25 +568,21 @@ y gasta Groq aunque duerma; es el fallback si Vosk no arranca.
 >>> ¿viste el partido de ayer?
 WAKE  ✗ DESCARTADO dormido y no dijo mi nombre  texto=«¿viste el partido de ayer?»
 >>> Rai, vení para acá
-WAKE  ✓ DESPIERTO por «Rai, vení para acá» foco=0.0790 minimo=0.0474
+WAKE  ✓ DESPIERTO por «Rai, vení para acá»
 NET   ✓ enviado «vení para acá» (0.01s)
 ```
 
 - El match ignora mayúsculas, acentos y puntuación, acepta las variantes con las
   que Whisper suele escribirlo (`WAKE_WORDS`: rai, ray, rae, raid…, incluido
-  "R.A.I.") y sólo lo busca en las primeras `WAKE_SEARCH_WORDS` palabras.
+  "R.A.I.") y lo busca en cualquier parte de la frase, pero sólo como
+  **vocativo** (llamarlo, no nombrarlo): «RAI, sentate», «oye/hola/che RAI»,
+  «Saludá, RAI», «¿estás bien, RAI?» sí; «el perro Ray durmiendo», «¿dónde
+  está el rey?» no. Si hay varios llamados gana el último.
   Además, `STT_PROMPT` le pasa a Whisper el vocabulario del dominio para que
   escriba "RAI" y no invente.
 - El nombre (y lo que venga antes) se recorta: al LLM le llega la instrucción
   sola. Si la frase es sólo "rai", se manda `WAKE_ACK_TEXT` para que conteste y
   se note que está escuchando (poné `""` para que despierte en silencio).
-- **Atención a quien lo llamó**: despertarse no es "escuchar todo lo que pase
-  el VAD durante N segundos". Al despertar se guarda el nivel de voz del "rai"
-  y, mientras dure la ventana, sólo se aceptan frases que lleguen al menos a
-  `nivel × ATTENTION_LEVEL_RATIO` (default 0.6) — se chequea **antes** de
-  transcribir, así que el fondo de la sala ni gasta Whisper. La referencia
-  sigue a la persona (EMA por frase) y decir "rai" de nuevo la re-engancha a
-  quien lo dijo. Log: `WAKE ✗ DESCARTADO más flojo que quien me llamó`.
 - Uso pensado: «oye rai» → «Sí, dime» → la orden **enseguida**; el robot
   contesta → la réplica **enseguida**. La ventana (`WAKE_WINDOW_S`, 6 s) es
   corta a propósito y **sólo corre mientras el mic escucha**: se congela
@@ -724,8 +604,7 @@ WAKE_MODE=audio           # audio | text
 WAKE_PHRASES=oye rai,oye ray,oye rey   # agregá "hola rai", "che rai"...
 WAKE_WINDOW_S=6     # ventana corta tras «Sí, dime» / tras cada respuesta
 REPLY_WAIT_S=12     # espera a que el robot conteste una orden
-ATTENTION_LEVEL_RATIO=0.25      # sin array: nivel mínimo relativo a la conversación; 0 = off
-ATTENTION_LEVEL_RATIO_ARRAY=0   # con array manda la dirección
+ASLEEP_STT=server   # dormido también transcribe y despierta por nombre (off = sólo Vosk)
 ```
 
 ## Tuning
@@ -734,7 +613,7 @@ All knobs live in [`config.py`](config.py): `BACKEND`, `MODEL_SIZE`,
 `LANGUAGE`, `STT_PROMPT`, `VAD_AGGRESSIVENESS`, `SILENCE_MS`,
 `PRE_SPEECH_PADDING_MS`, `MIN_UTTERANCE_MS`, los del foco del mic
 (`RMS_THRESHOLD`, `NEAR_RMS_THRESHOLD`, `NEAR_SNR_RATIO`, `ONSET_SPEECH_FRAMES`,
-`NOISE_FLOOR_*`), los del wake word (`WAKE_*`, `ATTENTION_*`), los del array
+`NOISE_FLOOR_*`), los del wake word (`WAKE_*`, `ASLEEP_STT`, `NAME_WAKE_*`), los del array
 (`RESPEAKER_*`, `DOA_*`) y los de mientras habla (`SPEAK_*`). Los más
 usados se pueden pisar desde `.env` — ver `.env.example`. Para el resto,
 ver el root README.
@@ -748,12 +627,12 @@ del servicio y de la Pi, un objeto JSON por línea, nunca audio:
 - Cada línea de consola (`k`: ok/drop/info/warn/err/dim), con los números de
   los descartes como campos.
 - Eventos estructurados (`k: "ev"`):
-  - `config`: al arrancar, todos los parámetros de config.py, commit de git, voces conocidas.
+  - `config`: al arrancar, todos los parámetros de config.py, commit de git.
   - `utt`: cada frase que cierra el VAD (aceptada o no, motivo, nivel p50/p90/máx, umbrales, ruido).
   - `weak`: voz que no llegó a abrir (rms máx vs umbral de apertura).
-  - `stt`: destino final de cada frase (`enviada`, `otra_voz`, `dormido`, `vacia`, `eco_prompt`,
-    `vieja`, `fuera_de_foco`, `nivel_atencion`, ...) con texto, latencia y confianza de
-    Groq, similitud de voz y voz reconocida.
+  - `stt`: destino final de cada frase (`enviada`, `dormido`, `nombre_dudoso`, `vacia`,
+    `eco_prompt`, `vieja`, `fuera_de_foco`, ...) con texto, latencia y confianza de
+    Whisper (hasta 2026-12-05 también `otra_voz`/`nivel_atencion` y similitud de voz).
   - `hb`: el heartbeat (ruido, umbrales vivos, contadores).
   - `wake`: cada «oye rai» del spotter, aceptado o no, con su nivel.
   - `spk_recognize` / `spk_learn`: memoria de voces.
@@ -778,7 +657,7 @@ con el formato común de los tres repos (contrato en
 días (`PERF_KEEP_DAYS`, `PERF_MAX_MB`, `PERF_DIR`; `PERF_ENABLED=0` las apaga).
 
 - `pi.utterance`: cada frase que procesa el worker de STT, desde que el VAD la
-  cerró hasta que se mandó (o se descartó), con cola, STT, huella de voz y envío.
+  cerró hasta que se mandó (o se descartó), con cola, STT y envío.
 - `pi.reply`: del envío al `SPEAK_START` del robot = la espera que siente la
   persona (lo mismo que `reply_s` del evento `speak`).
 - `pi.wake`: cada «oye rai» del spotter, aceptado o con su motivo de rechazo.
@@ -879,8 +758,7 @@ los números que lo explican. Razones posibles:
 | `VAD ✗ DESCARTADO el robot empezó a hablar` | llegó `SPEAK_START` a mitad de frase | nada: es lo esperado |
 | `VAD ✗ DESCARTADO era el «oye rai»…` | la frase de wake no se transcribe | nada |
 | `WAKE ✗ DESCARTADO dormido: no transcribo hasta oír «oye rai»` | modo audio, nadie lo llamó | decir la frase de wake; ver `spotter oyó` en `HB` |
-| `WAKE ✗ DESCARTADO más flojo que quien me llamó  nivel=… minimo=… foco=…` | otra persona más lejos que quien dijo "rai" | `ATTENTION_LEVEL_RATIO` |
-| `WAKE ✗ DESCARTADO dormido y no dijo mi nombre  texto=«…»` | modo texto: transcribió pero no empezó con "rai" | `WAKE_WORDS` si Whisper escribió el nombre raro |
+| `WAKE ✗ DESCARTADO dormido y no me llamó  texto=«…»` | dormido: transcribió pero no lo llamó por el nombre | `WAKE_WORDS` si Whisper escribió el nombre raro |
 | `STT ✗ DESCARTADO Groq no devolvió texto` | error de Groq (línea `✖` arriba) o audio inaudible | API key / red / ganancia |
 | `STT ✗ DESCARTADO eco del prompt de Whisper` | Whisper repitió `STT_PROMPT`: ruido | nada |
 | `NET ✖ …` | transcribió bien pero no llegó al orquestador | IP / puerto / firewall |

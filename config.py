@@ -452,106 +452,13 @@ WAKE_FOLLOW_SPEECH_MS = int(_env_float("WAKE_FOLLOW_SPEECH_MS", 210))
 # turno. Por defecto nada: el orquestador ya contesta «Sí, dime» al evento
 # `awake`.
 WAKE_ACK_TEXT = _env_str("WAKE_ACK_TEXT", "")
-# Atención por NIVEL, sólo sin mic array (con el ReSpeaker manda la dirección,
-# DoA). La gente dice «hola rai» fuerte y la instrucción más bajo, así que la
-# referencia NO es el volumen del wake: es la primera instrucción aceptada
-# después (y la sigue con una EMA). Mientras dure la ventana se exige llegar a
-# referencia × este factor. 0 = desactivado.
-ATTENTION_LEVEL_RATIO = _env_float("ATTENTION_LEVEL_RATIO", 0.25)
-# Lo mismo con el ReSpeaker: por defecto apagado, la dirección hace ese trabajo.
-ATTENTION_LEVEL_RATIO_ARRAY = _env_float("ATTENTION_LEVEL_RATIO_ARRAY", 0.0)
-ATTENTION_FOLLOW_ALPHA = 0.3
-
-# --- Verificación de hablante (speaker_id.py) -----------------------------------
-# Despierto, sólo se transcribe lo que dice la MISMA VOZ que dijo «oye rai»
-# (huella de voz, no volumen): las voces de fondo se descartan aunque lleguen
-# fuertes, y por eso el umbral de nivel puede quedar más bajo. Necesita
-# sherpa-onnx y el modelo en models/ (ver README); si falta, se desactiva solo.
-SPEAKER_VERIFY_ENABLED = _env_bool("SPEAKER_VERIFY_ENABLED", True)
-# TitaNet-small (NVIDIA NeMo, ONNX de sherpa-onnx). Medido en LibriSpeech:
-# otra persona da similitud ~0.07 (p95 0.27); la misma, 0.55-0.85 según
-# cuánto audio haya en la referencia.
-SPEAKER_MODEL_NAME = _env_str("SPEAKER_MODEL_NAME", "nemo_en_titanet_small.onnx")
-# Similitud coseno mínima con la referencia para aceptar la frase (0-1).
-# Es DINÁMICA: depende de cuánto conoce el robot la voz de quien lo llamó
-# (segundos de voz del perfil reconocido en la memoria de voces). Una voz
-# nueva o que apenas está conociendo (huella ruidosa, sólo el «oye rai»)
-# necesita SPEAKER_MIN_SIMILARITY_NEW; una voz con SPEAKER_KNOWN_S o más de
-# perfil, SPEAKER_MIN_SIMILARITY_KNOWN; en el medio, lineal. Sólo cuenta el
-# perfil con SPEAKER_MEMORY=on (observe/off: siempre el de voz nueva).
-# Calibrar con `python speaker_id.py`.
-SPEAKER_MIN_SIMILARITY_NEW = _env_float("SPEAKER_MIN_SIMILARITY_NEW", 0.12)
-SPEAKER_MIN_SIMILARITY_KNOWN = _env_float("SPEAKER_MIN_SIMILARITY_KNOWN", 0.30)
-SPEAKER_KNOWN_S = _env_float("SPEAKER_KNOWN_S", 120.0)
-if os.getenv("SPEAKER_MIN_SIMILARITY", "").strip():
-    warn("CONFIG", "SPEAKER_MIN_SIMILARITY ya no se usa: el umbral es dinámico "
-         "(SPEAKER_MIN_SIMILARITY_NEW / _KNOWN, SPEAKER_KNOWN_S)")
-# Con menos audio que esto el «oye rai» no sirve de referencia: la toma la
-# primera frase aceptada (la decide el nivel, como antes).
-SPEAKER_MIN_REF_S = _env_float("SPEAKER_MIN_REF_S", 0.8)
-# Frases más cortas que esto ("sí", "no") no se comparan: la huella de 0.5 s
-# no es confiable. Pasan (las filtra el nivel).
-SPEAKER_MIN_AUDIO_S = _env_float("SPEAKER_MIN_AUDIO_S", 0.7)
-# Tope de audio de la referencia (el «oye rai» + las últimas frases aceptadas).
-SPEAKER_REF_MAX_S = _env_float("SPEAKER_REF_MAX_S", 8.0)
-
-# --- Recorte de frases mezcladas (mix_trim.py) -------------------------------------
-# Si dos personas se pisan, la frase entera puede no pasar la dirección (DoA) o
-# la huella de voz aunque una parte sea de quien llamó. Con esto, en vez de
-# tirarla, se juzga por tramos y se transcribe sólo lo de quien llamó.
-# Experimental: apagado por defecto.
-MIX_TRIM_ENABLED = _env_bool("MIX_TRIM_ENABLED", False)
-# Largo de cada tramo (s): la dirección y el resultado se deciden con esta resolución.
-MIX_TRIM_SEG_S = _env_float("MIX_TRIM_SEG_S", 0.5)
-# Ventana de la huella de voz por tramo (s). Menos de ~1 s da huellas ruidosas.
-MIX_TRIM_WIN_S = _env_float("MIX_TRIM_WIN_S", 1.0)
-# Similitud mínima de una ventana para contar como quien llamó. Con 1 s de
-# audio la similitud da más baja que con la frase entera: calibrar con el log.
-MIX_TRIM_MIN_SIM = _env_float("MIX_TRIM_MIN_SIM", 0.30)
-# Con menos audio conservado que esto se descarta igual (s).
-MIX_TRIM_MIN_KEEP_S = _env_float("MIX_TRIM_MIN_KEEP_S", 0.8)
-# Margen que se suma a cada lado de lo conservado (s), para no cortar palabras.
-MIX_TRIM_PAD_S = _env_float("MIX_TRIM_PAD_S", 0.15)
-
-# --- Memoria de voces (speaker_memory.py) ---------------------------------------
-# Sin enrolamiento: cada conversación (de «oye rai» a dormirse) es de una sola
-# persona, así que al cerrarla se aprende su huella y queda guardada en la Pi.
-# Al despertar, si el «oye rai» es de una voz conocida, la referencia arranca
-# con su perfil (no con ~1 s de audio).
-#   "on":      aprende y usa los perfiles al despertar.
-#   "observe": aprende y loguea a quién reconoce, pero no lo usa para decidir.
-#   "off":     nada (como antes).
-# Borrar todo: `python speaker_id.py --forget`. Ver qué aprendió: `--voices`.
-SPEAKER_MEMORY = _env_str("SPEAKER_MEMORY", "on").lower()
-# Dónde se guarda (una subcarpeta por MIC_MODE y modelo: huellas de mics o
-# modelos distintos no son comparables).
-SPEAKER_DB_DIR = _env_str("SPEAKER_DB_DIR", "") or os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "data", "speakers")
-# Reconocer al despertar: el «oye rai» (~1 s, huella ruidosa) contra los
-# perfiles. Alto a propósito: reconocer mal suma un perfil ajeno.
-SPEAKER_RECOGNIZE_SIM = _env_float("SPEAKER_RECOGNIZE_SIM", 0.55)
-# Al cerrar una sesión, contra las voces guardadas: >= MERGE es esa persona
-# (refuerza su perfil); < NEW con todas es alguien nuevo; en el medio, duda
-# y no se aprende (mejor no aprender que mezclar dos personas).
-SPEAKER_MERGE_SIM = _env_float("SPEAKER_MERGE_SIM", 0.6)
-SPEAKER_NEW_SIM = _env_float("SPEAKER_NEW_SIM", 0.3)
-# Sesiones en duda parecidas entre sí (>= MERGE) que hacen falta para crear
-# la voz de alguien parecido a una persona ya conocida.
-SPEAKER_NEW_CONFIRM = int(_env_float("SPEAKER_NEW_CONFIRM", 3))
-# Para aprender, una sesión tiene que juntar al menos esto de voz verificada.
-SPEAKER_LEARN_MIN_S = _env_float("SPEAKER_LEARN_MIN_S", 6.0)
-# Sólo se aprende de frases aceptadas con esta similitud o más (además de la
-# del wake): las que pasaron raspando pueden traer otra voz mezclada.
-SPEAKER_LEARN_MIN_SIM = _env_float("SPEAKER_LEARN_MIN_SIM", 0.5)
-# Tope de audio por sesión para aprender (lo más largo, más lento en la Pi).
-SPEAKER_SESSION_MAX_S = _env_float("SPEAKER_SESSION_MAX_S", 30.0)
-# Cuánto pesa un perfil guardado (en segundos de voz equivalentes) al
-# mezclarlo con la sesión o con una sesión nueva: con tope sigue adaptándose.
-SPEAKER_PROFILE_WEIGHT_S = _env_float("SPEAKER_PROFILE_WEIGHT_S", 60.0)
-# Voces vistas en UNA sola sesión y no vueltas a ver en estos días se borran.
-# 0 = nunca.
-SPEAKER_FORGET_DAYS = _env_float("SPEAKER_FORGET_DAYS", 30)
-
+# Sacados el 2026-12-05 (plan de escucha a distancia): huella de voz
+# (speaker_id/speaker_memory), recorte de frases mezcladas (mix_trim) y
+# atención por nivel. Si el .env los sigue pisando, avisar en vez de callar.
+_GONE = [k for k in os.environ if k.startswith(("SPEAKER_", "MIX_TRIM_", "ATTENTION_"))]
+if _GONE:
+    warn("CONFIG", f"ya no se usan (se sacó la huella de voz y la atención por nivel): "
+         f"{', '.join(sorted(_GONE))}")
 # --- Mientras el robot habla ----------------------------------------------------
 # "mute": se descarta todo el audio (como siempre).
 # "keyword": se sigue descartando todo, salvo una ORDEN DE CORTE
@@ -575,7 +482,6 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 MODEL_PATH = os.path.join(_HERE, "models", f"faster-whisper-{MODEL_SIZE}")
 WAKE_MODEL_PATH = os.path.join(_HERE, "models", WAKE_MODEL_NAME)
 SILERO_MODEL_PATH = os.path.join(_HERE, "models", SILERO_MODEL_NAME)
-SPEAKER_MODEL_PATH = os.path.join(_HERE, "models", SPEAKER_MODEL_NAME)
 
 # Clips de audio para ajustar el wake word (wake_clips.py): frases cercanas
 # dormido (¿«oye rai» perdidos?), lo que disparó el spotter y las frases donde

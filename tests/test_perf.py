@@ -172,17 +172,10 @@ class FakeWake:
     def wake_count(self): return 0
     def window_deadline(self): return 0.0
     def restore_window(self, _deadline): pass
-    def filter(self, text, _level=0.0): return text
+    def filter(self, text): return text
     def await_reply(self): pass
     def strip_wake(self, text): return text
     def says_name(self, _text): return False
-
-
-class FakeSpeaker:
-    enabled = False
-
-    def follow(self, *_a, **_k): pass
-    def lock(self, _audio): pass
 
 
 class FakeClips:
@@ -211,9 +204,9 @@ class TranscribeWorkerTest(LogDirTestCase):
         self.transcriber = transcriber or FakeTranscriber(text)
         worker = threading.Thread(target=self.main.transcribe_worker, daemon=True, args=(
             audio_queue, self.transcriber, wake or FakeWake(), self.link,
-            self.main.Counters(), FakeSpeaker(), False, None, FakeClips()))
+            self.main.Counters(), False, None, FakeClips()))
         worker.start()
-        audio_queue.put((audio, 0.05, time.monotonic(), False, None, None, asleep))
+        audio_queue.put((audio, 0.05, time.monotonic(), False, None, asleep))
         deadline = time.monotonic() + 5
         while not self.perf_records("pi.utterance") and time.monotonic() < deadline:
             time.sleep(0.02)
@@ -239,7 +232,7 @@ class TranscribeWorkerTest(LogDirTestCase):
         self.assertGreaterEqual(rec["ms"], rec["stt_ms"])
         self.assertIsNotNone(rec["send_ms"])
         self.assertEqual(rec["chars"], len("decime la hora"))
-        self.assertFalse(rec["trimmed"])
+        self.assertNotIn("trimmed", rec)
         self.assertNotIn("decime", json.dumps(rec))  # sin texto
 
         [stt] = [r for r in read_records(self.tmp.name, "stt-") if r.get("ev") == "stt"]
@@ -303,10 +296,10 @@ class TranscribeWorkerTest(LogDirTestCase):
         audio_queue: "queue.Queue" = queue.Queue()
         audio = np.zeros(16000, dtype=np.float32)
         for _ in range(2):
-            audio_queue.put((audio, 0.05, time.monotonic(), False, None, None, True))
+            audio_queue.put((audio, 0.05, time.monotonic(), False, None, True))
         worker = threading.Thread(target=self.main.transcribe_worker, daemon=True, args=(
             audio_queue, TwoTexts(""), wake, self.link, self.main.Counters(),
-            FakeSpeaker(), False, None, FakeClips()))
+            False, None, FakeClips()))
         worker.start()
         payload = json.loads(self.orch.messages.get(timeout=3))
         self.assertEqual(payload["text"], "sentate.")

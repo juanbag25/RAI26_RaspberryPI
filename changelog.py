@@ -12,6 +12,15 @@ log (un descarte nuevo, un evento nuevo, un umbral con otro significado).
 
 CHANGES: list[dict] = [
     {
+        "id": "sin-huella",
+        "date": "2026-12-05",
+        "what": "Sin huella de voz (speaker_id/speaker_memory), sin recorte de frases mezcladas "
+                "(mix_trim) y sin atención por nivel: despierto se atiende todo lo que pase el "
+                "VAD. Desaparecen los outcomes `otra_voz` y `nivel_atencion`, los campos `spk_*`, "
+                "`voice`, `mix` del `stt` y `voice`/`voice_ref_s` del `hb`. Un «oye rai» estando "
+                "despierto ya no se rechaza como `traspaso_lejano`.",
+    },
+    {
         "id": "wake-por-nombre",
         "date": "2026-12-05",
         "what": "Dormido también se transcribe (ASLEEP_STT=server: sólo con el STT del server, "

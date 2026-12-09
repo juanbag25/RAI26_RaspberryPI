@@ -7,7 +7,6 @@ import struct
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -28,12 +27,9 @@ import numpy as np
 from audio_capture import LinuxAudioCapture
 from battery import POWER_LOG_S, report_power
 from config import (
-    ATTENTION_LEVEL_RATIO,
-    ATTENTION_LEVEL_RATIO_ARRAY,
     ASLEEP_STT,
     BACKEND,
     CTRL_PORT,
-    DOA_MIN_IN_FOCUS,
     DOA_POLL_HZ,
     DOA_SPEAKER_SECTOR,
     DOA_TOLERANCE_DEG,
@@ -44,7 +40,6 @@ from config import (
     LAUNCH_UP_ORDER,
     LAUNCHER_PORT,
     MIC_MODE,
-    MIX_TRIM_ENABLED,
     ORCH_EVENT_PREFIX,
     RESPEAKER_ENABLED,
     RESPEAKER_LED_BRIGHTNESS,
@@ -52,8 +47,6 @@ from config import (
     SPEAK_BARGE_RATIO,
     SPEAK_LISTEN_MODE,
     SPEAK_STOP_PHRASES,
-    SPEAKER_MIN_SIMILARITY_KNOWN,
-    SPEAKER_MIN_SIMILARITY_NEW,
     STT_PROMPT,
     WAKE_ACK_DECIDE_MS,
     WAKE_DOA_WINDOW_S,
@@ -73,9 +66,7 @@ from changelog import CHANGES
 from log import (DEBUG, dbg, dim, drop, err, event, fmt, info, ok, perf, persist, run_id,
                  previous_run_end, warn)
 import rai_perf
-from mix_trim import MixContext, MixTrimmer, doa_by_segment
 from respeaker import ReSpeaker
-from speaker_id import SpeakerLock, load_embedder, load_memory
 from vad import VoiceActivityDetector
 from wake_clips import WakeClips
 from wake_word import WakeWord, normalize
@@ -298,14 +289,11 @@ class Counters:
         self.sent = 0           # mensajes que llegaron al orquestador
         self.send_failed = 0
         self.muted_frames = 0   # frames descartados por SPEAK_START
-        self.unfocused = 0      # utterances más flojas que quien nos llamó
         self.wakes = 0          # disparos del spotter de audio
         self.asleep = 0         # utterances descartadas por estar dormido (modo audio)
         self.off_focus = 0      # utterances descartadas por dirección (DoA)
         self.barge_ins = 0      # órdenes de corte enviadas mientras el robot hablaba
         self.dropped_stale = 0  # utterances descartadas por vieja/atrasada en cola
-        self.other_voice = 0    # utterances descartadas por voz distinta (speaker_id)
-        self.mix_trimmed = 0    # frases mezcladas de las que se mandó sólo una parte
 
 
 def transcribe_worker(
@@ -314,7 +302,6 @@ def transcribe_worker(
     wake: WakeWord,
     orchestrator: OrchestratorLink,
     counters: Counters,
-    speaker: SpeakerLock,
     text_wake: bool,
     launch: LaunchRequest,
     clips: WakeClips,
@@ -327,33 +314,21 @@ def transcribe_worker(
     a la conexión TCP, no se drenaban frames del mic y el buffer de captura
     se atrasaba/perdía contenido, sumando desfase a las respuestas del robot.
 
-    Despierto, la huella de voz (speaker_id.py) se calcula en paralelo con
-    Groq: no suma latencia, y si es otra voz se tira la transcripción.
-    `text_wake`: sin spotter, el wake (y la referencia de voz) sale del texto,
-    y también la frase de arranque («rai, arriba», ver launch_request.py).
-
-    MIX_TRIM_ENABLED: una frase rechazada entera por dirección o por voz se
-    juzga por tramos (mix_trim.py) y, si se puede, se transcribe sólo la
-    parte de quien llamó.
+    `text_wake`: sin spotter, la frase de arranque («rai, arriba», ver
+    launch_request.py) también sale del texto.
+    Sin huella de voz desde 2026-12-05 (casi no rechazaba a nadie): quién le
+    habla al robot lo decide el wake por nombre y la ventana de despierto.
     """
-    judge_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="speaker")
-    mixer = MixTrimmer(speaker)
-
-    def timed_judge(audio):
-        t0 = time.monotonic()
-        verdict = speaker.judge(audio)
-        return verdict, time.monotonic() - t0
 
     def process(item, rec: dict) -> str:
-        """Una utterance: STT + voz + wake + envío. Devuelve su destino
-        (outcome del evento "stt" del log persistente) y va llenando `rec`."""
+        """Una utterance: STT + wake + envío. Devuelve su destino (outcome del
+        evento "stt" del log persistente) y va llenando `rec`."""
         # wake_prefix: la frase empieza con el «oye rai» que oyó el spotter
         # (la persona siguió hablando sin esperar el «Sí, dime»).
-        # mix: contexto para recortar frases mezcladas (MIX_TRIM_ENABLED).
         # spot: lo que fue oyendo Vosk durante la frase (wake_spotter.take_heard).
         # asleep: la frase se cerró con el robot dormido (ASLEEP_STT): sólo
         # sirve si lo llama por su nombre.
-        audio, level, queued_at, wake_prefix, mix, spot, asleep = item
+        audio, level, queued_at, wake_prefix, spot, asleep = item
         age = time.monotonic() - queued_at
         seconds = len(audio) / 16000.0
         rec.update(audio_s=round(seconds, 2), level=round(level, 5), age_s=round(age, 2),
@@ -364,30 +339,10 @@ def transcribe_worker(
             counters.dropped_stale += 1
             drop("STT", "vieja en cola", edad_s=f"{age:.1f}", nivel=level)
             return "vieja"
-        # Recorte: lo que se manda es sólo una parte de la frase. Ya se
-        # verificó contra quien llamó dentro de mixer.trim(), y no se suma a
-        # la referencia de voz (los bordes pueden traer algo de la otra).
-        trimmed = None
-        if mix is not None and mix.doa_rejected:
-            # La dirección la rechazó entera (hilo de captura): ¿hay un pedazo
-            # que sí venga de quien llamó?
-            trimmed = mixer.trim(audio, mix.doa_rejected, mix)
-            rec.update(mix=trimmed.summary, doa=mix.doa_values)
-            if trimmed.audio is None:
-                counters.off_focus += 1
-                if not trimmed.mixed:
-                    drop("DOA", "fuera de foco", **mix.doa_values)
-                return "fuera_de_foco"
-            counters.mix_trimmed += 1
-            audio = trimmed.audio
         pending = audio_queue.qsize()
         if pending:
             warn("STT", f"{pending} utterances esperando en cola (Groq lento?)")
         dbg(f"transcribiendo {seconds:.1f}s de audio...", "STT")
-        # La frase del «oye rai» (wake_prefix) es la referencia misma: no se
-        # compara. Dormido no hay referencia contra la cual comparar.
-        judging = speaker.enabled and wake.is_awake() and not wake_prefix and trimmed is None
-        verdict = judge_pool.submit(timed_judge, audio) if judging else None
         t0 = time.monotonic()
         if asleep and BACKEND == "server":
             # Dormido no se cae a Groq: sería pagar por la charla ajena.
@@ -398,38 +353,6 @@ def transcribe_worker(
         counters.transcribed += 1
         rec.update(text=text, stt_s=round(elapsed, 3), conf=stt_confidence, stt_calls=1,
                    **(getattr(transcriber, "last_metrics", None) or {}))
-        if verdict is not None:
-            # spk_wait_s: lo que la huella de voz atrasó la frase (corre en
-            # paralelo con Groq; si es > 0, la Pi es el cuello de botella).
-            t_wait = time.monotonic()
-            verdict, spk_s = verdict.result()
-            rec.update(spk_s=round(spk_s, 3), spk_wait_s=round(time.monotonic() - t_wait, 3))
-            rec.update(spk_sim=verdict.similarity, spk_ok=verdict.accepted,
-                       spk_th=None if verdict.threshold is None else round(verdict.threshold, 3),
-                       spk_why=verdict.why, spk_ref_s=round(speaker.ref_seconds(), 1),
-                       voice=speaker.voice_label())
-        if (text and MIX_TRIM_ENABLED and verdict is not None and not verdict.accepted
-                and not (text_wake and wake.says_name(text))):
-            # Otra voz en la frase entera: ¿hay un pedazo de quien llamó? La
-            # transcripción entera no se loguea suelta: va dentro del bloque
-            # MIX, y la línea STT de abajo es la del recorte.
-            trimmed = mixer.trim(audio, f"otra voz sim={verdict.similarity:.2f}", mix,
-                                 full_text=text)
-            rec["mix"] = trimmed.summary
-            if trimmed.audio is None:
-                counters.other_voice += 1
-                if not trimmed.mixed:
-                    speaker.report(verdict, level)
-                return "otra_voz"
-            counters.mix_trimmed += 1
-            audio = trimmed.audio
-            verdict = None
-            t0 = time.monotonic()
-            text, stt_confidence = transcriber.transcribe(audio)
-            elapsed = time.monotonic() - t0
-            counters.transcribed += 1
-            rec.update(text=text, stt_s=round(elapsed, 3), conf=stt_confidence, stt_calls=2,
-                       **(getattr(transcriber, "last_metrics", None) or {}))
         if asleep and not wake.is_awake() and not text:
             counters.asleep += 1
             return "dormido"
@@ -438,9 +361,7 @@ def transcribe_worker(
             drop("STT", "Groq no devolvió texto (error arriba, o audio inaudible)",
                  audio_s=f"{len(audio) / 16000.0:.1f}", nivel=level)
             return "vacia"
-        tag = (f"  [recortada {trimmed.kept_s:.1f}/{trimmed.total_s:.1f} s]"
-               if trimmed is not None else "")
-        info("STT", f"«{text}» ({elapsed:.2f}s, confianza={stt_confidence:.2f}){tag}")
+        info("STT", f"«{text}» ({elapsed:.2f}s, confianza={stt_confidence:.2f})")
         if is_prompt_echo(text):
             drop("STT", "eco del prompt de Whisper: es ruido, no habló nadie")
             return "eco_prompt"
@@ -473,34 +394,17 @@ def transcribe_worker(
                 dim("WAKE", "la frase era sólo el «oye rai»: pido el «Sí, dime»")
                 wake.announce()
                 return "solo_wake"
-        if (verdict is not None and not verdict.accepted
-                and text_wake and wake.says_name(text)):
-            # Modo texto: otra persona que lo llama por su nombre toma el foco
-            # (en modo audio eso lo decide el spotter, en handle_wake).
-            info("SPK", f"otra voz (sim={verdict.similarity:.2f}) pero me llamó "
-                 "por mi nombre: le paso el foco")
-        elif verdict is not None and not speaker.report(verdict, level):
-            counters.other_voice += 1
-            return "otra_voz"
         # Wake word: hasta que lo llamen por su nombre, no sale nada de acá.
         wakes_before = wake.wake_count()
         window_before = wake.window_deadline()
-        payload = wake.filter(text, level)
+        payload = wake.filter(text)
         if wake.wake_count() != wakes_before:
-            # Esta frase lo despertó (modo texto, o «rai» dicho estando
-            # despierto): su voz es la nueva referencia.
-            speaker.lock(audio)
             rec["woke"] = True
             if not wake_prefix:
                 # Whisper oyó el nombre: muestra para medir el spotter (si
                 # `spot` no trae la frase, Vosk no la reconoció).
                 rec["clip"] = clips.save(audio, "nombre", spot=spot, text=text,
                                          level=round(level, 5))
-        elif payload and trimmed is None:
-            # Para la memoria de voces sólo cuenta lo bien verificado: la
-            # frase del wake o una aceptada con similitud alta.
-            speaker.follow(audio, verdict.similarity if verdict is not None else None,
-                           trusted=wake_prefix)
         if not payload:
             return "filtrada_wake"
         rec["sent_text"] = payload
@@ -532,27 +436,19 @@ def transcribe_worker(
         # Salvo que esta sea de dormido: puede ser el «hola RAI» que despierta
         # y la siguiente su orden; se procesan en orden (el STT del server
         # tarda ~0,1 s, la cola no crece).
-        while not item[6]:
+        while not item[5]:
             try:
                 newer = audio_queue.get_nowait()
             except queue.Empty:
                 break
             if newer is None:  # señal de shutdown
                 return
-            if newer[6] and not item[6]:
+            if newer[5]:
                 # Una de dormido (sólo vale si nombra a RAI) no le gana el
                 # lugar a una de la conversación.
                 counters.dropped_stale += 1
                 event("stt", outcome="superada", asleep=True,
                       audio_s=round(len(newer[0]) / 16000.0, 2), level=round(newer[1], 5))
-                continue
-            if _doa_rejected(newer) and not _doa_rejected(item):
-                # Una que la dirección rechazó (en cola sólo para intentar el
-                # recorte) no le gana el lugar a una que sí pasó.
-                counters.off_focus += 1
-                drop("DOA", "fuera de foco", **newer[4].doa_values)
-                event("stt", outcome="fuera_de_foco", audio_s=round(len(newer[0]) / 16000.0, 2),
-                      level=round(newer[1], 5), doa=newer[4].doa_values)
                 continue
             counters.dropped_stale += 1
             drop("STT", "superada por una más nueva en cola")
@@ -579,23 +475,16 @@ def perf_utterance(outcome: str, rec: dict, queued_at: float) -> None:
     perf("pi.utterance", rai_perf.ms_since(queued_at), rec.get("turn"), outcome=outcome,
          audio_s=rec.get("audio_s"), queue_ms=rai_perf.to_ms(rec.get("age_s")),
          stt_ms=rai_perf.to_ms(rec.get("stt_s")), stt_calls=rec.get("stt_calls", 0),
-         spk_ms=rai_perf.to_ms(rec.get("spk_s")), spk_wait_ms=rai_perf.to_ms(rec.get("spk_wait_s")),
          send_ms=rai_perf.to_ms(rec.get("send_s")), conf=rec.get("conf"),
          logprob_min=rec.get("logprob_min"), no_speech_max=rec.get("no_speech_max"),
          segs_drop=rec.get("segs_drop"), awake=rec.get("awake"), wake_prefix=rec.get("wake_prefix"),
-         trimmed="mix" in rec, chars=None if sent_text is None else len(sent_text))
+         asleep=rec.get("asleep"), chars=None if sent_text is None else len(sent_text))
 
 
 # Cada cuánto el emisor de eventos mira si se durmió (eso es tiempo que pasa,
 # no un evento). Los wakes no esperan a este polling: `WakeWord.on_announce`
 # despierta al emisor en el momento (ver OrchestratorEvents.kick).
 WAKE_EVENT_POLL_S = 0.1
-
-
-def _doa_rejected(item) -> bool:
-    """¿La dirección rechazó esta frase entera? (en cola sólo para el recorte)"""
-    mix = item[4]
-    return mix is not None and bool(mix.doa_rejected)
 
 
 _KICK = object()  # OrchestratorEvents.kick(): no es un evento, sólo despierta el loop
@@ -752,7 +641,6 @@ def heartbeat_worker(
     wake: WakeWord,
     spotter,
     spatial: Spatial,
-    speaker: SpeakerLock,
     audio_queue: "queue.Queue",
     counters: Counters,
 ) -> None:
@@ -817,10 +705,6 @@ def heartbeat_worker(
             totals += f" descartadas_viejas={counters.dropped_stale}"
         if counters.off_focus:
             totals += f" fuera_de_foco={counters.off_focus}"
-        if counters.other_voice:
-            totals += f" otra_voz={counters.other_voice}"
-        if counters.mix_trimmed:
-            totals += f" recortadas={counters.mix_trimmed}"
         if counters.barge_ins:
             totals += f" cortes={counters.barge_ins}"
         parts.append(totals)
@@ -832,14 +716,6 @@ def heartbeat_worker(
             awake = "despierto"
             if spatial.enabled:
                 awake += f" foco={_deg(spatial.focus.focus)}±{DOA_TOLERANCE_DEG:.0f}"
-            if wake.min_level() > 0:
-                awake += " " + fmt(nivel_ref=wake.focus_level(), minimo=wake.min_level())
-            if speaker.enabled:
-                ref_s = speaker.ref_seconds()
-                awake += f" voz_ref={ref_s:.1f}s" if ref_s else " voz_ref=ninguna"
-                known = speaker.voice_label()
-                if known:
-                    awake += f" ({known})"
             parts.append(awake)
         else:
             parts.append("dormido")
@@ -868,7 +744,6 @@ def heartbeat_worker(
               near=round(vad.near_threshold(), 5), opened=st.opened, accepted=st.accepted,
               rejected=st.rejected, weak=st.weak, awake=wake.is_awake(),
               muted=mute.is_muted(), queue=audio_queue.qsize(),
-              voice=speaker.voice_label(), voice_ref_s=round(speaker.ref_seconds(), 1),
               totals=dict(vars(counters)))
         line = " · ".join(parts)
         if problem:
@@ -984,16 +859,7 @@ def main() -> None:
              "README): sin DoA ni parámetros DSP, foco sólo por nivel")
     spatial = Spatial(array)
     recorder = start_recorder(capture)
-    # Huella de voz de quien despertó al robot (speaker_id.py).
-    embedder = load_embedder()
-    speaker = SpeakerLock(embedder, load_memory(embedder))
-    if speaker.enabled:
-        ok("SPK", "verificación de hablante activa: despierto, sólo escucho la voz "
-           f"que me llamó (sim>={SPEAKER_MIN_SIMILARITY_NEW:g} voz nueva … "
-           f"{SPEAKER_MIN_SIMILARITY_KNOWN:g} voz conocida)")
-
-    wake = WakeWord(level_ratio=(ATTENTION_LEVEL_RATIO_ARRAY if spatial.enabled
-                                 else ATTENTION_LEVEL_RATIO))
+    wake = WakeWord()
     counters = Counters()
 
     # Mute remoto: el orquestador avisa SPEAK_START/SPEAK_END mientras habla
@@ -1111,7 +977,7 @@ def main() -> None:
     worker = threading.Thread(
         target=transcribe_worker,
         args=(audio_queue, transcriber, wake, orchestrator, counters,
-              speaker, spotter is None, launch, clips),
+              spotter is None, launch, clips),
         daemon=True,
     )
     worker.start()
@@ -1120,7 +986,6 @@ def main() -> None:
     # dime» en cada wake, chime al dormirse). La Pi no emite sonido.
     def on_asleep() -> None:
         spatial.on_asleep()
-        speaker.clear()
 
     events = OrchestratorEvents(wake, orchestrator, on_asleep=on_asleep, launch=launch)
     if WAKE_WORD_ENABLED:
@@ -1129,21 +994,19 @@ def main() -> None:
 
     event("config", **config_snapshot(), git=rai_perf.git_version(__file__), host=socket.gethostname(),
           orchestrator=orchestrator.describe(), launcher=launch.describe(), vad_engine=vad.engine,
-          spotter=spotter is not None, speaker=speaker.enabled,
-          voices=[v.label for v in speaker.known_voices()], heartbeat_s=HEARTBEAT_S,
+          spotter=spotter is not None, heartbeat_s=HEARTBEAT_S,
           max_queue_age_s=MAX_QUEUE_AGE_S, boot_uptime_s=boot_uptime_s, changes=CHANGES)
     # Con qué se midió (métricas perf-*: R-AI-026/observability/PERF.md).
     perf("config", backend=BACKEND, stt_model=(GROQ_MODEL if BACKEND == "groq" else "whisper-large-v3-turbo@server" if BACKEND == "server" else None),
          wake_mode=WAKE_MODE if WAKE_WORD_ENABLED else "off", spotter=spotter is not None,
-         vad_engine=vad.engine, mic_mode=MIC_MODE, speaker=speaker.enabled,
-         spk_sim_new=SPEAKER_MIN_SIMILARITY_NEW, spk_sim_known=SPEAKER_MIN_SIMILARITY_KNOWN,
+         vad_engine=vad.engine, mic_mode=MIC_MODE,
          max_queue_age_s=MAX_QUEUE_AGE_S, boot_uptime_s=boot_uptime_s,
          changes=",".join(c["id"] for c in CHANGES))
 
     if HEARTBEAT_S > 0:
         threading.Thread(
             target=heartbeat_worker,
-            args=(vad, mute, wake, spotter, spatial, speaker, audio_queue, counters),
+            args=(vad, mute, wake, spotter, spatial, audio_queue, counters),
             daemon=True,
         ).start()
 
@@ -1176,21 +1039,9 @@ def main() -> None:
             perf("pi.wake", accepted=False, reason="sector_ruido", was_awake=wake.is_awake(),
                  level=round(level, 5))
             return False
-        if wake.is_awake():
-            # Traspaso: otra persona (o la misma) vuelve a llamarlo. Tiene que
-            # sonar cerca (filtro general) o venir del foco actual: un «rai»
-            # de fondo no se roba el robot.
-            near = vad.near_threshold()
-            same_place = (spatial.focus.focus is not None
-                          and reading.in_focus >= DOA_MIN_IN_FOCUS)
-            if level < near and not same_place:
-                drop("WAKE", f"otro «{heard}» pero lejano: no cambio el foco",
-                     nivel=level, umbral=near, dir=_deg(reading.direction))
-                event("wake", heard=heard, accepted=False, reason="traspaso_lejano",
-                      level=round(level, 5), level_src=level_src, near=round(near, 5))
-                perf("pi.wake", accepted=False, reason="traspaso_lejano", was_awake=True,
-                     level=round(level, 5))
-                return False
+        # Estando despierto, otro «oye rai» (otra persona, o la misma) toma el
+        # robot siempre: el nombre es 100 % para él, suene cerca o lejos
+        # (hasta 2026-12-05 uno flojo se rechazaba como «traspaso_lejano»).
         perf("pi.wake", accepted=True, reason=None, was_awake=wake.is_awake(),
              level=round(level, 5))
         event("wake", heard=heard, accepted=True, was_awake=wake.is_awake(),
@@ -1203,8 +1054,6 @@ def main() -> None:
                        was_awake=wake.is_awake())
         old_focus = spatial.focus.focus
         wake.wake_from_audio(announce=announce)
-        if voice is not None:
-            speaker.lock(voice)
         if spatial.enabled:
             new_focus = reading.direction if reading.n >= 2 else None
             spatial.focus.lock(new_focus)
@@ -1417,7 +1266,7 @@ def main() -> None:
                 if asleep and asleep_stt and (BACKEND != "server" or transcriber.available()):
                     # Dormido igual se transcribe: Whisper oye el nombre
                     # mejor que Vosk de lejos (el worker decide).
-                    audio_queue.put((audio, level, time.monotonic(), False, None, spot, True))
+                    audio_queue.put((audio, level, time.monotonic(), False, spot, True))
                     continue
                 if asleep:
                     counters.asleep += 1
@@ -1427,28 +1276,12 @@ def main() -> None:
                     event("stt", outcome="dormido", level=round(level, 5),
                           audio_s=round(len(audio) / 16000.0, 2), spot=spot, clip=clip)
                     continue
-                # Recorte de frases mezcladas: la dirección por tramo se lee
-                # ahora, mientras las lecturas siguen en el buffer del array.
-                mix = None
-                if MIX_TRIM_ENABLED and wake.is_awake() and not wake_prefix:
-                    doa_segs = (doa_by_segment(spatial.angles, spatial.focus,
-                                               vad.last_span[0], len(audio))
-                                if spatial.enabled and vad.last_span is not None else None)
-                    mix = MixContext(doa_segs, spatial.focus.focus)
                 # Dirección: ¿viene de quien lo llamó? (y nunca de un sector
                 # de ruido propio del robot). Sin array, no decide nada.
                 if spatial.enabled and vad.last_span is not None:
                     reading = spatial.reading(*vad.last_span)
                     accepted, why = spatial.focus.judge(reading)
-                    if not accepted and mix is not None and why == "fuera de foco":
-                        # No se tira todavía: el hilo de STT intenta quedarse
-                        # con los tramos de quien llamó (y loguea el bloque MIX).
-                        mix.doa_rejected = f"dirección: {reading.in_focus:.0%} en foco"
-                        mix.doa_values = dict(
-                            dir=_deg(reading.direction),
-                            foco=f"{_deg(spatial.focus.focus)}±{DOA_TOLERANCE_DEG:.0f}",
-                            en_foco=f"{reading.in_focus:.0%}", lecturas=reading.n)
-                    elif not accepted:
+                    if not accepted:
                         counters.off_focus += 1
                         drop("DOA", why, dir=_deg(reading.direction),
                              foco=f"{_deg(spatial.focus.focus)}±{DOA_TOLERANCE_DEG:.0f}",
@@ -1461,15 +1294,7 @@ def main() -> None:
                         spatial.focus.follow(reading.direction)
                     dbg(f"dirección {_deg(reading.direction)} ({why}, "
                         f"{reading.in_focus:.0%} en foco, {reading.n} lecturas)", "DOA")
-                # Atención por nivel (sin array): despierto, sólo lo que llega
-                # al nivel de esta conversación (el fondo no gasta Whisper).
-                if not wake.accepts_level(level):
-                    counters.unfocused += 1
-                    event("stt", outcome="nivel_atencion", level=round(level, 5),
-                          min_level=round(wake.min_level(), 5),
-                          audio_s=round(len(audio) / 16000.0, 2))
-                    continue
-                audio_queue.put((audio, level, time.monotonic(), wake_prefix, mix, spot, False))
+                audio_queue.put((audio, level, time.monotonic(), wake_prefix, spot, False))
 
     except KeyboardInterrupt:
         if exit_reason == "fin":
@@ -1484,8 +1309,6 @@ def main() -> None:
               totals=dict(vars(counters)))
         if recorder is not None:
             recorder.close()
-        # Aprende la conversación abierta antes de salir (Ctrl+C, systemd).
-        speaker.close()
         if array is not None:
             array.stop_polling()
             array.leds_off()
