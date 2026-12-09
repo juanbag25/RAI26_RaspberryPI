@@ -74,9 +74,15 @@ class ServerTranscriber(GroqTranscriber):
                 last_exc = exc
         raise last_exc or RuntimeError("sin URLs")
 
-    def transcribe(self, audio_np: np.ndarray) -> tuple[str, float]:
+    def available(self) -> bool:
+        """¿Vale intentar el server? (False tras un fallo, por STT_SERVER_RETRY_S)."""
+        return time.monotonic() >= self._down_until
+
+    def transcribe(self, audio_np: np.ndarray, fallback: bool = True) -> tuple[str, float]:
+        """`fallback=False`: si el server no contesta, "" en vez de Groq (las
+        frases de dormido no gastan Groq, ver ASLEEP_STT)."""
         self.last_metrics = {}
-        if time.monotonic() >= self._down_until:
+        if self.available():
             t0 = time.monotonic()
             try:
                 body = self._post(wav_bytes(audio_np))
@@ -92,7 +98,7 @@ class ServerTranscriber(GroqTranscriber):
                                      "server_ms": body.get("x_server_ms"),
                                      "rtt_ms": round((time.monotonic() - t0) * 1000, 1)}
                 return text, conf
-        if not self._fallback_ok:
+        if not (self._fallback_ok and fallback):
             return "", 0.0
         text, conf = super().transcribe(audio_np)
         self.last_metrics = {**self.last_metrics, "stt_backend": "groq"}

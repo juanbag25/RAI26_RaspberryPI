@@ -12,6 +12,18 @@ log (un descarte nuevo, un evento nuevo, un umbral con otro significado).
 
 CHANGES: list[dict] = [
     {
+        "id": "wake-por-nombre",
+        "date": "2026-12-05",
+        "what": "Dormido también se transcribe (ASLEEP_STT=server: sólo con el STT del server, "
+                "sin caer a Groq) y la frase despierta si LLAMA a RAI por su nombre (vocativo: "
+                "«RAI, sentate», «hola RAI», «Saludá, RAI», «¿estás bien, RAI?»; mencionarlo no "
+                "cuenta). Vale en cualquier posición de la frase, no sólo en las 3 primeras "
+                "palabras, y gana el último llamado. `stt` de dormido: outcome `dormido` ahora "
+                "trae `text`; nuevo `nombre_dudoso` (Whisper inseguro: NAME_WAKE_MAX_NO_SPEECH / "
+                "NAME_WAKE_MIN_LOGPROB); `name_wake` = lo despertó el texto, no el spotter. "
+                "Plan: PLAN_ESCUCHA_A_DISTANCIA.md.",
+    },
+    {
         "id": "stt-server",
         "date": "2026-12-04",
         "what": "BACKEND=server (default): Whisper large-v3-turbo en la GPU del LLM server "

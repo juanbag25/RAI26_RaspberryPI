@@ -7,9 +7,11 @@ explícito: hasta que alguien dice "rai", todo lo transcripto se descarta.
 El match es sobre el TEXTO ya transcripto (no un keyword spotter sobre audio):
 el pipeline igual transcribe la utterance, así que sale gratis y no agrega
 modelos ni dependencias. Se normaliza a minúsculas sin acentos ni puntuación y
-se compara contra WAKE_WORDS en las primeras WAKE_SEARCH_WORDS palabras — más
-la concatenación de esas palabras, que rescata el "R.A.I." -> "r a i" -> "rai"
-que a veces devuelve Whisper.
+se busca el nombre (WAKE_WORDS) usado como VOCATIVO en cualquier parte de la
+frase: «RAI, sentate», «oye RAI», «Saludá, RAI» sí; «el perro Ray durmiendo»
+no (ver `_find`). Más el "R.A.I." -> "r a i" -> "rai" deletreado al principio.
+Desde 2026-12-05 también dormido en modo audio (ASLEEP_STT): Whisper en el
+server oye el nombre mejor que Vosk de lejos.
 
 Una vez despierto queda una ventana CORTA de WAKE_WINDOW_S segundos para
 seguir la charla sin repetir el nombre. La ventana sólo corre mientras el mic
@@ -67,7 +69,21 @@ _WAKE_LOOKALIKES = {"rey", "rei", "rail"}
 # sea sólo esto.
 _WAKE_FILLERS = {"oye", "oi", "oe", "ey", "hey", "ei", "eh", "ah", "o", "sea", "ose",
                  "osha", "ocho", "che", "hola", "se", "y", "a", "bueno", "vamos", "ok",
-                 "okey", "dale"}
+                 "okey", "dale",
+                 # Más «oye» según Whisper (grabaciones 20/11–01/12): «Osher
+                 # Rai», «¡Hosha Ray!», «José Ray», «¿Tosha Ray?», «Rosha Rai».
+                 "osher", "hosha", "jose", "tosha", "rosha", "oshe", "oya",
+                 # Llamadas: «escuchame, RAI», «buen día, RAI», «gracias, RAI».
+                 "escuchame", "escucha", "mira", "buen", "buenas", "dia", "gracias", "chau",
+                 "adios", "perdon", "disculpa"}
+# Llamadas que, justo antes del nombre, lo hacen vocativo aunque Whisper no
+# ponga puntuación («y ando oye Ray sentate»).
+_CALL_WORDS = {"oye", "oi", "oe", "ey", "hey", "che", "hola", "escuchame", "osher", "hosha",
+               "tosha", "rosha", "oshe", "oya", "ose"}
+# Fin de oración: lo que se dijo antes es otra frase (no es la orden).
+_SENTENCE_END = ".!?…"
+# Puntuación que separa un vocativo («Saludá, RAI», «RAI, sentate»).
+_PAUSE = ",;:" + _SENTENCE_END
 
 
 def normalize(text: str) -> str:
@@ -289,13 +305,47 @@ class WakeWord:
                 owners.append(i)
         return words, owners
 
-    def _find(self, words: list[str]) -> int | None:
-        """Índice (en `words`) de la palabra donde termina el wake word."""
+    def _find(self, text: str, words: list[str], owners: list[int]) -> int | None:
+        """Índice (en `words`) del nombre usado como VOCATIVO, o None.
+
+        Llamarlo, no nombrarlo: «RAI, sentate», «oye RAI», «hola RAI»,
+        «Saludá, RAI», «¿estás bien, RAI?», «Saltá, RAI, saltá» sí; «aparece
+        Ray durmiendo», «el otro día en la clase de RAI» no. El nombre vale si
+        su IZQUIERDA es borde (principio del texto, fin de oración o pausa) o
+        sólo muletillas/llamadas desde el principio de la oración. Los
+        parecidos (rey/rei, cómo oye Whisper «rai») piden además pausa o fin a
+        la DERECHA: «Rey, plena emergencia» sí, «el rey» no.
+        Si hay varios, gana el último: lo que sigue es la orden más nueva
+        («Oye, RAI. Sí, dime. Oye, RAI, sentate»).
+
+        Medido sobre las 1377 frases etiquetadas del 20/11–01/12 (2026-12-05):
+        dispara en 115 de 293 frases para RAI y, de las 902 ajenas, en 42
+        que eran casi todas «¡Oye RAI!» solo (sin orden, por eso «ajenas»).
+        """
+        tokens = text.split()
+        found = None
+        for i, word in enumerate(words):
+            strong = word in self._words
+            if not strong and word not in _WAKE_LOOKALIKES:
+                continue
+            tok = tokens[owners[i]]
+            prev = tokens[owners[i] - 1] if owners[i] > 0 else ""
+            # Oración actual: desde el último fin de oración antes del nombre.
+            start = i
+            while start > 0 and not tokens[owners[start - 1]].rstrip("\"'»”)").endswith(tuple(_SENTENCE_END)):
+                start -= 1
+            left = (owners[i] == 0 or prev.rstrip("\"'»”)").endswith(tuple(_PAUSE))
+                    or tok[:1] in "¡¿"
+                    or (i > 0 and words[i - 1] in _CALL_WORDS)
+                    or all(w in _WAKE_FILLERS for w in words[start:i]))
+            right = (i == len(words) - 1 or owners[i] == len(tokens) - 1
+                     or tok.rstrip("\"'»”)").endswith(tuple(_PAUSE)))
+            if left and (strong or right):
+                found = i
+        if found is not None:
+            return found
+        # Iniciales deletreadas al principio: "r a i" / "r. a. i." -> "rai".
         head = words[:WAKE_SEARCH_WORDS]
-        for i, word in enumerate(head):
-            if word in self._words:
-                return i
-        # Iniciales deletreadas: "r a i" / "r. a. i." -> "rai".
         for end in range(2, len(head) + 1):
             if "".join(head[:end]) in self._words:
                 return end - 1
@@ -303,11 +353,14 @@ class WakeWord:
 
     @staticmethod
     def _before_name(text: str, words: list[str], owners: list[int], index: int) -> str:
-        """Lo que se dijo ANTES del nombre, sin las muletillas de las puntas
-        («Oye, saludá, RAI» -> «saludá»). "" si no había más que muletillas."""
-        if all(w in _WAKE_FILLERS for w in words[:index]):
-            return ""
+        """Lo que se dijo ANTES del nombre en la MISMA oración, sin las
+        muletillas de las puntas («Oye, saludá, RAI» -> «saludá»; «Bla bla.
+        ¡Oye RAI!» -> ""). "" si no había más que muletillas."""
         tokens = text.split()[:owners[index]]
+        for cut in range(len(tokens) - 1, -1, -1):
+            if tokens[cut].rstrip("\"'»”)").endswith(tuple(_SENTENCE_END)):
+                tokens = tokens[cut + 1:]
+                break
 
         def filler(token: str) -> bool:
             return all(w in _WAKE_FILLERS for w in normalize(token).split())
@@ -319,8 +372,11 @@ class WakeWord:
         return " ".join(tokens).strip(" ,.;:-—¡!¿?")
 
     def says_name(self, text: str) -> bool:
-        """¿La frase empieza llamándolo («rai, ...»)? Sin tocar el estado."""
-        return WAKE_WORD_ENABLED and self._find(self._tokenize(text)[0]) is not None
+        """¿La frase lo LLAMA por su nombre (vocativo)? Sin tocar el estado."""
+        if not WAKE_WORD_ENABLED:
+            return False
+        words, owners = self._tokenize(text)
+        return self._find(text, words, owners) is not None
 
     def strip_wake(self, text: str) -> str:
         """Saca el «oye rai» del principio de una frase que se sabe que
@@ -359,7 +415,7 @@ class WakeWord:
         if not words:
             return None
 
-        index = self._find(words)
+        index = self._find(text, words, owners)
         if index is None:
             if self.is_awake():
                 self._renew()  # sigue la conversación: renueva la ventana

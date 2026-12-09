@@ -76,7 +76,10 @@ class SpotterStats:
 class WakeSpotter:
     def __init__(self, stop_phrases: tuple[str, ...] = (),
                  launch_phrases: tuple[str, ...] = (),
-                 brake_phrases: tuple[str, ...] = ()) -> None:
+                 brake_phrases: tuple[str, ...] = (),
+                 threaded: bool = True) -> None:
+        """`threaded=False`: sin hilo; quien lo usa llama `process(frame)`
+        frame a frame (replay.py, determinista sobre un WAV)."""
         # Import acá y no arriba: main.py tiene que poder arrancar en modo
         # texto aunque vosk no esté instalado.
         from vosk import KaldiRecognizer, Model, SetLogLevel
@@ -130,8 +133,9 @@ class WakeSpotter:
         self._frames_done = 0
         self._cooldown_frames = int(WAKE_COOLDOWN_S * 1000 / FRAME_MS)
         self._cooldown_until_frame = 0
-        self._thread = threading.Thread(target=self._run, name="wake-spotter", daemon=True)
-        self._thread.start()
+        if threaded:
+            self._thread = threading.Thread(target=self._run, name="wake-spotter", daemon=True)
+            self._thread.start()
 
     # -- API para el loop de captura ------------------------------------------
 
@@ -188,18 +192,23 @@ class WakeSpotter:
             frame = self._queue.get()
             if frame is None:
                 return
-            with self._lock:
-                self._stats.frames += 1
-            self._frames_done += 1
-            try:
-                if self._rec.AcceptWaveform(frame):
-                    text = json.loads(self._rec.Result()).get("text", "")
-                    self._check(text, final=True)
-                elif WAKE_ON_PARTIAL:
-                    text = json.loads(self._rec.PartialResult()).get("partial", "")
-                    self._check(text, final=False)
-            except Exception as exc:  # noqa: BLE001 - nunca matar el spotter
-                err("SPOT", f"{type(exc).__name__}: {exc}")
+            self.process(frame)
+
+    def process(self, frame: bytes) -> None:
+        """Decodifica un frame en el hilo que llama (lo usa `_run`, y replay.py
+        sin hilo). La detección queda para `take_detection()`."""
+        with self._lock:
+            self._stats.frames += 1
+        self._frames_done += 1
+        try:
+            if self._rec.AcceptWaveform(frame):
+                text = json.loads(self._rec.Result()).get("text", "")
+                self._check(text, final=True)
+            elif WAKE_ON_PARTIAL:
+                text = json.loads(self._rec.PartialResult()).get("partial", "")
+                self._check(text, final=False)
+        except Exception as exc:  # noqa: BLE001 - nunca matar el spotter
+            err("SPOT", f"{type(exc).__name__}: {exc}")
 
     def _matches(self, text: str) -> str | None:
         """Frase de la gramática que aparece en `text` (la de más a la izquierda).

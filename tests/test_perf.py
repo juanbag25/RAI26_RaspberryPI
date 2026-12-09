@@ -150,14 +150,18 @@ class FakeOrchestrator:
 
 
 class FakeTranscriber:
-    def __init__(self, text: str) -> None:
+    def __init__(self, text: str, no_speech: float = 0.01) -> None:
         self.text = text
+        self.no_speech = no_speech
         self.last_metrics: dict = {}
+        self.fallback: list[bool] = []
 
-    def transcribe(self, audio):
+    def transcribe(self, audio, fallback: bool = True):
         time.sleep(0.02)
+        self.fallback.append(fallback)
         self.last_metrics = {"segs": 1, "segs_drop": 0, "logprob_min": -0.2,
-                             "no_speech_max": 0.01, "compression_max": 1.1, "raw_text": None}
+                             "no_speech_max": self.no_speech, "compression_max": 1.1,
+                             "raw_text": None}
         return self.text, 0.93
 
 
@@ -178,6 +182,11 @@ class FakeSpeaker:
     enabled = False
 
     def follow(self, *_a, **_k): pass
+    def lock(self, _audio): pass
+
+
+class FakeClips:
+    def save(self, *_a, **_k): return None
 
 
 class TranscribeWorkerTest(LogDirTestCase):
@@ -194,15 +203,17 @@ class TranscribeWorkerTest(LogDirTestCase):
         self.orch.close()
         super().tearDown()
 
-    def run_worker(self, text: str) -> None:
+    def run_worker(self, text: str, wake=None, asleep: bool = False,
+                   transcriber: "FakeTranscriber | None" = None) -> None:
         import numpy as np
         audio_queue: "queue.Queue" = queue.Queue()
         audio = np.zeros(16000, dtype=np.float32)
+        self.transcriber = transcriber or FakeTranscriber(text)
         worker = threading.Thread(target=self.main.transcribe_worker, daemon=True, args=(
-            audio_queue, FakeTranscriber(text), FakeWake(), self.link, self.main.Counters(),
-            FakeSpeaker(), False, None, None))
+            audio_queue, self.transcriber, wake or FakeWake(), self.link,
+            self.main.Counters(), FakeSpeaker(), False, None, FakeClips()))
         worker.start()
-        audio_queue.put((audio, 0.05, time.monotonic(), False, None, None))
+        audio_queue.put((audio, 0.05, time.monotonic(), False, None, None, asleep))
         deadline = time.monotonic() + 5
         while not self.perf_records("pi.utterance") and time.monotonic() < deadline:
             time.sleep(0.02)
@@ -241,6 +252,66 @@ class TranscribeWorkerTest(LogDirTestCase):
         self.assertEqual(rec["outcome"], "vacia")
         self.assertIsNone(rec["send_ms"])
         self.assertIsNone(rec["chars"])
+
+
+    # -- dormido: wake por nombre en el texto (ASLEEP_STT) ---------------------
+
+    def asleep_wake(self):
+        from wake_word import WakeWord
+        return WakeWord()  # recién creado: dormido
+
+    def test_asleep_call_by_name_is_sent(self) -> None:
+        wake = self.asleep_wake()
+        self.run_worker("RAI, sentate.", wake=wake, asleep=True)
+        payload = json.loads(self.orch.messages.get(timeout=3))
+        self.assertEqual(payload["text"], "sentate.")
+        self.assertTrue(wake.is_awake())
+        self.assertEqual(self.transcriber.fallback, [False])  # dormido no usa Groq
+        [rec] = self.perf_records("pi.utterance")
+        self.assertEqual(rec["outcome"], "enviada")
+
+    def test_asleep_mention_is_not_sent(self) -> None:
+        wake = self.asleep_wake()
+        self.run_worker("Mirá, aparece Ray durmiendo.", wake=wake, asleep=True)
+        self.assertTrue(self.orch.messages.empty())
+        self.assertFalse(wake.is_awake())
+        [rec] = self.perf_records("pi.utterance")
+        self.assertEqual(rec["outcome"], "dormido")
+
+    def test_asleep_name_with_unsure_whisper_does_not_wake(self) -> None:
+        wake = self.asleep_wake()
+        self.run_worker("", wake=wake, asleep=True,
+                        transcriber=FakeTranscriber("RAI, sentate.", no_speech=0.9))
+        self.assertTrue(self.orch.messages.empty())
+        self.assertFalse(wake.is_awake())
+        [rec] = self.perf_records("pi.utterance")
+        self.assertEqual(rec["outcome"], "nombre_dudoso")
+
+
+    def test_asleep_call_then_order_both_queued(self) -> None:
+        # «Hola RAI.» y la orden se cierran antes de que el worker las tome:
+        # la del nombre no se descarta por «superada» y la orden se manda.
+        import numpy as np
+        wake = self.asleep_wake()
+        texts = iter(["Hola RAI.", "sentate."])
+
+        class TwoTexts(FakeTranscriber):
+            def transcribe(self, audio, fallback=True):
+                self.text = next(texts)
+                return super().transcribe(audio, fallback)
+
+        audio_queue: "queue.Queue" = queue.Queue()
+        audio = np.zeros(16000, dtype=np.float32)
+        for _ in range(2):
+            audio_queue.put((audio, 0.05, time.monotonic(), False, None, None, True))
+        worker = threading.Thread(target=self.main.transcribe_worker, daemon=True, args=(
+            audio_queue, TwoTexts(""), wake, self.link, self.main.Counters(),
+            FakeSpeaker(), False, None, FakeClips()))
+        worker.start()
+        payload = json.loads(self.orch.messages.get(timeout=3))
+        self.assertEqual(payload["text"], "sentate.")
+        audio_queue.put(None)
+        worker.join(timeout=5)
 
 
 class SendTranscriptTest(unittest.TestCase):

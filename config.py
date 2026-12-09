@@ -408,8 +408,8 @@ WAKE_WORDS = (
     "rai", "ray", "rae", "raid", "rai26", "raii",
     "rye", "wry", "rai's",
 )
-# Sólo se busca el nombre en las primeras N palabras de la frase: "rai vení" sí,
-# "el otro día en la clase de rai..." no.
+# Desde 2026-12-05 el nombre vale en cualquier posición si es VOCATIVO (ver
+# wake_word._find); esto queda sólo para el «R.A.I.» deletreado al principio.
 WAKE_SEARCH_WORDS = int(_env_float("WAKE_SEARCH_WORDS", 3))
 # Ventana de conversación en segundos, CORTA a propósito: el uso es «oye rai»
 # -> «Sí, dime» -> la orden enseguida; y cuando el robot contesta, la réplica
@@ -417,6 +417,25 @@ WAKE_SEARCH_WORDS = int(_env_float("WAKE_SEARCH_WORDS", 3))
 # SPEAK_END del «Sí, dime» o de la respuesta) y mientras habla no corre. Si
 # empezás a hablar dentro de la ventana, no se cierra a mitad de frase.
 WAKE_WINDOW_S = _env_float("WAKE_WINDOW_S", 6.0)
+# Wake por NOMBRE en el texto, también dormido (2026-12-05, plan de escucha a
+# distancia): además del spotter (Vosk, rápido pero flojo de lejos), cada frase
+# que pasa el VAD estando dormido se transcribe con Whisper y, si LLAMA a RAI
+# por su nombre («RAI, sentate», «hola RAI», «¿estás bien, RAI?»: vocativo,
+# ver wake_word._find), se toma como dirigida a él sin más filtros.
+#   "server": sólo con BACKEND=server y el server contestando (no se gasta
+#             Groq con charla ajena; si el server cae, dormido vuelve a ser
+#             sólo el spotter). Default.
+#   "always": con cualquier backend (Groq cobra y limita por minuto).
+#   "off":    como antes: dormido no se transcribe nada.
+ASLEEP_STT = _env_str("ASLEEP_STT", "server").lower()
+# El nombre despierta al 100 % sólo si Whisper está seguro de lo que oyó: con
+# audio flojo puede inventar «RAI» (está en STT_PROMPT). Peor segmento de la
+# frase: no_speech_prob <= esto y avg_logprob >= esto. Ojo (2026-12-05): el
+# STT del server devuelve no_speech_prob=0.0 siempre (hasta con silencio), así
+# que hoy sólo decide el logprob. En los 269 tramos flojos que entran sin
+# umbrales (replay.py) los «RAI» sueltos dieron logprob -0.3 a -1.0.
+NAME_WAKE_MAX_NO_SPEECH = _env_float("NAME_WAKE_MAX_NO_SPEECH", 0.5)
+NAME_WAKE_MIN_LOGPROB = _env_float("NAME_WAKE_MIN_LOGPROB", -1.0)
 # Después de mandarle una orden al orquestador: cuánto se espera a que el
 # robot empiece a contestar (LLM + TTS) sin dormirse. Si contesta, al terminar
 # de hablar vuelve a correr WAKE_WINDOW_S; si la orden fue sólo movimiento

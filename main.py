@@ -30,6 +30,7 @@ from battery import POWER_LOG_S, report_power
 from config import (
     ATTENTION_LEVEL_RATIO,
     ATTENTION_LEVEL_RATIO_ARRAY,
+    ASLEEP_STT,
     BACKEND,
     CTRL_PORT,
     DOA_MIN_IN_FOCUS,
@@ -57,6 +58,8 @@ from config import (
     WAKE_ACK_DECIDE_MS,
     WAKE_DOA_WINDOW_S,
     WAKE_FOLLOW_SPEECH_MS,
+    NAME_WAKE_MAX_NO_SPEECH,
+    NAME_WAKE_MIN_LOGPROB,
     WAKE_MODE,
     WAKE_PHRASES,
     WAKE_WINDOW_S,
@@ -348,11 +351,13 @@ def transcribe_worker(
         # (la persona siguió hablando sin esperar el «Sí, dime»).
         # mix: contexto para recortar frases mezcladas (MIX_TRIM_ENABLED).
         # spot: lo que fue oyendo Vosk durante la frase (wake_spotter.take_heard).
-        audio, level, queued_at, wake_prefix, mix, spot = item
+        # asleep: la frase se cerró con el robot dormido (ASLEEP_STT): sólo
+        # sirve si lo llama por su nombre.
+        audio, level, queued_at, wake_prefix, mix, spot, asleep = item
         age = time.monotonic() - queued_at
         seconds = len(audio) / 16000.0
         rec.update(audio_s=round(seconds, 2), level=round(level, 5), age_s=round(age, 2),
-                   wake_prefix=wake_prefix, awake=wake.is_awake())
+                   wake_prefix=wake_prefix, awake=wake.is_awake(), asleep=asleep)
         if spot:
             rec["spot"] = spot
         if age > MAX_QUEUE_AGE_S:
@@ -384,7 +389,11 @@ def transcribe_worker(
         judging = speaker.enabled and wake.is_awake() and not wake_prefix and trimmed is None
         verdict = judge_pool.submit(timed_judge, audio) if judging else None
         t0 = time.monotonic()
-        text, stt_confidence = transcriber.transcribe(audio)
+        if asleep and BACKEND == "server":
+            # Dormido no se cae a Groq: sería pagar por la charla ajena.
+            text, stt_confidence = transcriber.transcribe(audio, fallback=False)
+        else:
+            text, stt_confidence = transcriber.transcribe(audio)
         elapsed = time.monotonic() - t0
         counters.transcribed += 1
         rec.update(text=text, stt_s=round(elapsed, 3), conf=stt_confidence, stt_calls=1,
@@ -421,6 +430,9 @@ def transcribe_worker(
             counters.transcribed += 1
             rec.update(text=text, stt_s=round(elapsed, 3), conf=stt_confidence, stt_calls=2,
                        **(getattr(transcriber, "last_metrics", None) or {}))
+        if asleep and not wake.is_awake() and not text:
+            counters.asleep += 1
+            return "dormido"
         if not text:
             counters.empty += 1
             drop("STT", "Groq no devolvió texto (error arriba, o audio inaudible)",
@@ -432,6 +444,25 @@ def transcribe_worker(
         if is_prompt_echo(text):
             drop("STT", "eco del prompt de Whisper: es ruido, no habló nadie")
             return "eco_prompt"
+        if asleep and not wake.is_awake():
+            # Dormido (y el spotter no lo despertó mientras tanto): sólo pasa
+            # si lo LLAMA por su nombre, y entonces es 100 % para él.
+            metrics = getattr(transcriber, "last_metrics", None) or {}
+            if not wake.says_name(text):
+                counters.asleep += 1
+                drop("WAKE", "dormido y no me llamó", texto=f"«{text}»")
+                rec["clip"] = clips.save(audio, "dormido", spot=spot, text=text,
+                                         level=round(level, 5))
+                return "dormido"
+            no_speech, logprob = metrics.get("no_speech_max"), metrics.get("logprob_min")
+            if ((no_speech is not None and no_speech > NAME_WAKE_MAX_NO_SPEECH)
+                    or (logprob is not None and logprob < NAME_WAKE_MIN_LOGPROB)):
+                # Con audio flojo Whisper puede inventar «RAI» (está en el prompt).
+                drop("WAKE", f"«{text}» nombra a RAI pero Whisper no está seguro",
+                     no_speech=no_speech, logprob=logprob)
+                return "nombre_dudoso"
+            rec["name_wake"] = True
+            info("WAKE", f"me llamaron por el nombre sin que lo oyera el spotter: «{text}»")
         if text_wake and launch.matches(text):
             # Modo texto: la frase sigue su camino (va al LLM con el resto).
             launch.request(text, order_on_up=False)
@@ -498,13 +529,23 @@ def transcribe_worker(
         # Si mientras esperábamos se acumularon más utterances, sólo nos
         # importa la más nueva: si no, se responde tarde a algo que la
         # persona ya dio por perdido (y probablemente repitió).
-        while True:
+        # Salvo que esta sea de dormido: puede ser el «hola RAI» que despierta
+        # y la siguiente su orden; se procesan en orden (el STT del server
+        # tarda ~0,1 s, la cola no crece).
+        while not item[6]:
             try:
                 newer = audio_queue.get_nowait()
             except queue.Empty:
                 break
             if newer is None:  # señal de shutdown
                 return
+            if newer[6] and not item[6]:
+                # Una de dormido (sólo vale si nombra a RAI) no le gana el
+                # lugar a una de la conversación.
+                counters.dropped_stale += 1
+                event("stt", outcome="superada", asleep=True,
+                      audio_s=round(len(newer[0]) / 16000.0, 2), level=round(newer[1], 5))
+                continue
             if _doa_rejected(newer) and not _doa_rejected(item):
                 # Una que la dirección rechazó (en cola sólo para intentar el
                 # recorte) no le gana el lugar a una que sí pasó.
@@ -1030,14 +1071,20 @@ def main() -> None:
                  f"caigo a WAKE_MODE=text")
     elif WAKE_WORD_ENABLED and WAKE_MODE != "text":
         warn("SPOT", f"WAKE_MODE={WAKE_MODE!r} desconocido, uso 'text'")
+    # Dormido también se transcribe (wake por nombre en el texto, ver config).
+    asleep_stt = ASLEEP_STT == "always" or (ASLEEP_STT == "server" and BACKEND == "server")
+    if ASLEEP_STT not in ("server", "always", "off"):
+        warn("WAKE", f"ASLEEP_STT={ASLEEP_STT!r} desconocido, uso 'off'")
 
     if not WAKE_WORD_ENABLED:
         warn("WAKE", "wake word DESACTIVADO (WAKE_WORD_ENABLED=False): se envía todo")
     elif spotter is not None:
         info("WAKE", f"modo AUDIO: decí «{WAKE_PHRASES[0]}» y esperá el «Sí, dime» del robot; "
-             f"dormido no transcribo nada; ventana {WAKE_WINDOW_S:.0f}s")
+             + ("dormido igual transcribo y despierto si me llaman por el nombre; "
+                if asleep_stt else "dormido no transcribo nada; ")
+             + f"ventana {WAKE_WINDOW_S:.0f}s")
     else:
-        info("WAKE", f"modo TEXTO: decí «rai» al principio de la frase; "
+        info("WAKE", f"modo TEXTO: llamame por el nombre («RAI, …», «hola RAI»); "
              f"ventana {WAKE_WINDOW_S:.0f}s")
     if barge_mode and spotter is None:
         warn("CTRL", "SPEAK_LISTEN_MODE=keyword necesita el spotter de audio: uso 'mute'")
@@ -1363,9 +1410,16 @@ def main() -> None:
             if closed and audio is not None:
                 level = vad.last_level
                 spot = spotter.take_heard() if spotter is not None else []
-                # Modo audio: dormido no se transcribe nada. Sólo el spotter
-                # escucha, y hasta que no oiga "oye rai" Groq no se entera.
-                if spotter is not None and not wake.is_awake():
+                # Modo audio, dormido: con ASLEEP_STT la frase va igual a
+                # Whisper (en el server) por si lo llaman por el nombre; si
+                # no, como antes, sólo el spotter escucha.
+                asleep = spotter is not None and not wake.is_awake()
+                if asleep and asleep_stt and (BACKEND != "server" or transcriber.available()):
+                    # Dormido igual se transcribe: Whisper oye el nombre
+                    # mejor que Vosk de lejos (el worker decide).
+                    audio_queue.put((audio, level, time.monotonic(), False, None, spot, True))
+                    continue
+                if asleep:
                     counters.asleep += 1
                     drop("WAKE", f"dormido: no transcribo hasta oír «{WAKE_PHRASES[0]}»",
                          nivel=level)
@@ -1415,7 +1469,7 @@ def main() -> None:
                           min_level=round(wake.min_level(), 5),
                           audio_s=round(len(audio) / 16000.0, 2))
                     continue
-                audio_queue.put((audio, level, time.monotonic(), wake_prefix, mix, spot))
+                audio_queue.put((audio, level, time.monotonic(), wake_prefix, mix, spot, False))
 
     except KeyboardInterrupt:
         if exit_reason == "fin":
