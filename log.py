@@ -116,8 +116,6 @@ _TAG_COLORS = {
     "CTRL": _WHITE,           # SPEAK_START / SPEAK_END del orquestador
     "ARRAY": _BLUE,           # ReSpeaker: parámetros DSP, LEDs, lecturas USB
     "DOA": _BRIGHT_CYAN,      # dirección de la voz y foco espacial
-    "SPK": _MAGENTA,          # verificación de hablante (huella de voz)
-    "MIX": _BRIGHT_CYAN,      # recorte de frases con dos voces (mix_trim.py)
     "LOG": _DIM,
     "HB": _DIM,               # heartbeat
     "POWER": _DIM,
@@ -344,22 +342,6 @@ def drop(tag: str, reason: str, **values: object) -> None:
         message += "  " + _paint(detail, _DIM)
     _emit(tag, "✗", message, symbol_color=_BRIGHT_YELLOW, kind="drop",
           plain=f"DESCARTADO {reason}", fields=values or None)
-
-
-def drop_block(tag: str, reason: str, lines: list[str], **values: object) -> None:
-    """drop() con un bloque de detalle debajo (ej. el mapa de tramos de
-    mix_trim.py), impreso de una sola vez."""
-    detail = fmt(**values)
-    message = _paint("DESCARTADO ", _BRIGHT_YELLOW, _BOLD) + _paint(reason, _BRIGHT_YELLOW)
-    if detail:
-        message += "  " + _paint(detail, _DIM)
-    _emit(tag, "✗", message, symbol_color=_BRIGHT_YELLOW, kind="drop",
-          plain=f"DESCARTADO {reason}", fields=values or None, lines=lines)
-
-
-def cut(tag: str, message: str, lines: list[str]) -> None:
-    """Se conservó sólo una parte de la frase (✂), con el detalle debajo."""
-    _emit(tag, "✂", message, symbol_color=_BRIGHT_CYAN, kind="cut", lines=lines)
 
 
 def warn(tag: str, message: str) -> None:

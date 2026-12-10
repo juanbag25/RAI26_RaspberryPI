@@ -21,10 +21,8 @@ Qué muestra:
 - Turnos del robot (speak): latencia desde el envío hasta que habla, duración,
   SPEAK_END perdidos; órdenes de corte (barge) y si el robot se calló.
 - Eventos al orquestador (orch_ev): cuántos no llegaron.
-- Voz (speaker_id): similitudes aceptadas / rechazadas, rechazos cerca del
-  umbral, reconocimientos al despertar, decisiones de la memoria de voces.
-- Frases mezcladas (mix_trim.py, MIX_TRIM_ENABLED): cuántas se recortaron,
-  por qué no las otras, y cuánto tardó el cómputo en la Pi.
+- Wakes aceptados / rechazados. (La huella de voz y el recorte de frases
+  mezcladas se sacaron el 2026-12-05: sus secciones ya no están.)
 - Pistas: reglas simples sobre los números de arriba. Son sugerencias para
   mirar, no ajustes automáticos.
 """
@@ -256,52 +254,11 @@ def main() -> None:
                 print(f"    «{s.get('text')}» oyó={s.get('spot')} clip={s.get('clip')}")
         print()
 
-    # --- voz -------------------------------------------------------------------
-    judged = [s for s in stt if s.get("spk_sim") is not None]
-    # Umbral dinámico: el de cada frase (spk_th); logs viejos, el fijo de entonces.
-    th_fixed = cfg.get("SPEAKER_MIN_SIMILARITY", 0.35)
-
-    def th_of(s: dict) -> float:
-        return s.get("spk_th") if s.get("spk_th") is not None else th_fixed
-
-    acc = [s["spk_sim"] for s in judged if s.get("spk_ok")]
-    rej = [s["spk_sim"] for s in judged if not s.get("spk_ok")]
-    near_rej = [s for s in judged if not s.get("spk_ok") and s["spk_sim"] >= th_of(s) - 0.1]
-    ths = [s.get("spk_th") for s in judged if s.get("spk_th") is not None]
-    print("== Voz (speaker_id, umbral " + (f"dinámico {pct(ths, 5, 50, 95)}" if ths
-                                           else str(th_fixed)) + ")")
-    print(f"  aceptadas:  {pct(acc, 5, 50)}")
-    print(f"  rechazadas: {pct(rej, 50, 95)}")
-    print(f"  rechazos a <0.1 del umbral: {len(near_rej)}"
-          + "".join(f"\n    sim={s['spk_sim']:.2f} (umbral {th_of(s):.2f}) "
-                  f"[{s.get('voice') or 'voz nueva'}] «{s.get('text', '')}»" for s in near_rej[-5:]))
-    rec = events(records, "spk_recognize")
-    learned = Counter(e.get("decision") for e in events(records, "spk_learn"))
-    print(f"  al despertar: {sum(1 for e in rec if e.get('voice'))} reconocidas de {len(rec)}; "
-          f"best_sim {pct([e.get('best_sim') for e in rec], 50, 90)}")
-    print("  memoria: " + (", ".join(f"{k}={n}" for k, n in learned.most_common()) or "-"))
+    # --- wakes ----------------------------------------------------------------
     wakes = events(records, "wake")
     print(f"  wakes: {sum(1 for w in wakes if w.get('accepted'))} aceptados, "
           f"{sum(1 for w in wakes if not w.get('accepted'))} rechazados")
     print()
-
-    # --- frases mezcladas (mix_trim.py) ------------------------------------------
-    mixes = [s for s in stt if s.get("mix")]
-    if mixes:
-        tried = [s for s in mixes if s["mix"].get("result") not in (
-            "sin datos por tramo", "ningún tramo es claramente de otro",
-            "ningún tramo es de quien llamó")]
-        cut_ok = [s for s in tried if s["mix"].get("result") == "recortada"]
-        print(f"== Frases mezcladas (MIX_TRIM, {len(mixes)} juzgadas por tramos)")
-        print(f"  con mezcla: {len(tried)}; recortadas y enviadas: {len(cut_ok)}")
-        print("  por qué no: " + (", ".join(f"{k}={n}" for k, n in Counter(
-            s["mix"].get("result") for s in mixes if s["mix"].get("result") != "recortada"
-        ).most_common()) or "-"))
-        print(f"  cómputo: {pct([s['mix'].get('compute_s') for s in mixes], 50, 90)} s")
-        for s in cut_ok[-5:]:
-            m = s["mix"]
-            print(f"    {m.get('uso')}  {m.get('kept_s')}/{m.get('total_s')} s  «{s.get('text', '')}»")
-        print()
 
     # --- pistas ----------------------------------------------------------------
     hints = []
@@ -315,9 +272,6 @@ def main() -> None:
     if len(weak) > max(5, len(utts)):
         hints.append("Hay más ráfagas de voz que no abrieron que frases cerradas: el umbral de "
                      "apertura (RMS_THRESHOLD / ruido x SNR) puede estar alto.")
-    if judged and len(near_rej) >= max(2, 0.2 * len(rej)):
-        hints.append("Varios rechazos de voz cerca del umbral: mirar los textos de arriba; si eran "
-                     "tuyos, bajar SPEAKER_MIN_SIMILARITY_NEW o _KNOWN (según la voz) 0.05.")
     if outcomes.get("vacia", 0) > 0.2 * max(1, sum(outcomes.values())):
         hints.append("Más del 20 % de las frases vuelven vacías de Groq: suele ser ruido que pasó el "
                      "VAD (subir SILERO_THRESHOLD o el umbral de nivel).")
