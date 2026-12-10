@@ -12,6 +12,14 @@ log (un descarte nuevo, un evento nuevo, un umbral con otro significado).
 
 CHANGES: list[dict] = [
     {
+        "id": "no-speech-silero",
+        "date": "2026-12-10",
+        "what": "El STT del server da no_speech_prob con Silero VAD (antes 0.0 siempre: el filtro "
+                "de alucinaciones por no_speech no hacía nada). Nuevo STT_MAX_NO_SPEECH_ALONE 0.8: "
+                "por encima se descarta el segmento aunque logprob sea bueno («Gracias.» sobre "
+                "silencio). `no_speech_max` del `stt` vuelve a tener sentido desde acá.",
+    },
+    {
         "id": "sin-umbrales-me-hablan",
         "date": "2026-12-09",
         "what": "Fase 3: en MIC_MODE=normal los umbrales de nivel valen 0 (RMS_THRESHOLD, "

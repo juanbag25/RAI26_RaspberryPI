@@ -127,6 +127,12 @@ STT_PROMPT = _env_str(
 # repetitivo (compression_ratio > STT_MAX_COMPRESSION, "sí sí sí sí...").
 STT_MAX_NO_SPEECH_PROB = _env_float("STT_MAX_NO_SPEECH_PROB", 0.6)
 STT_NO_SPEECH_LOGPROB = _env_float("STT_NO_SPEECH_LOGPROB", -0.7)
+# Y con no_speech_prob por encima de esto se descarta aunque Whisper esté
+# seguro del texto. Desde 2026-12-10 el STT del server lo calcula con Silero
+# VAD (Whisper turbo no lo da): voz real 0.00-0.13, silencio/ruido ~0.92-0.96,
+# y Whisper inventa «Gracias.» sobre silencio con logprob ~-0.4 (la regla de
+# arriba lo dejaba pasar). 1.0 = desactivado.
+STT_MAX_NO_SPEECH_ALONE = _env_float("STT_MAX_NO_SPEECH_ALONE", 0.8)
 STT_MIN_LOGPROB = _env_float("STT_MIN_LOGPROB", -1.2)
 STT_MAX_COMPRESSION = _env_float("STT_MAX_COMPRESSION", 2.4)
 # Frases que Whisper inventa con silencio/ruido (vienen de los subtítulos con

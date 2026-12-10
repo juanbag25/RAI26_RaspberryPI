@@ -11,6 +11,7 @@ from config import (
     SAMPLE_RATE,
     STT_HALLUCINATIONS,
     STT_MAX_COMPRESSION,
+    STT_MAX_NO_SPEECH_ALONE,
     STT_MAX_NO_SPEECH_PROB,
     STT_MIN_LOGPROB,
     STT_NO_SPEECH_LOGPROB,
@@ -38,6 +39,8 @@ def _segment_rejection(segment) -> str | None:
     no_speech = _field(segment, "no_speech_prob", 0.0)
     logprob = _field(segment, "avg_logprob", 0.0)
     compression = _field(segment, "compression_ratio", 0.0)
+    if no_speech > STT_MAX_NO_SPEECH_ALONE:
+        return f"sin voz (no_speech={no_speech:.2f})"
     if no_speech > STT_MAX_NO_SPEECH_PROB and logprob < STT_NO_SPEECH_LOGPROB:
         return f"sin voz (no_speech={no_speech:.2f}, logprob={logprob:.2f})"
     if logprob < STT_MIN_LOGPROB:

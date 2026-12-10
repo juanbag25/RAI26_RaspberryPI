@@ -78,6 +78,13 @@ class ServerTranscriberTest(unittest.TestCase):
         text, _ = self.make(c).transcribe(AUDIO)
         self.assertEqual(text, "")
 
+    def test_silence_dropped_even_if_whisper_is_sure(self):
+        # Silero dice «no hay voz» (0.96) y Whisper inventa «Gracias.» seguro.
+        c = FakeClient({"text": "Gracias.", "segments": [seg("Gracias.", logprob=-0.38, no_speech=0.96)]})
+        self.assertEqual(self.make(c).transcribe(AUDIO)[0], "")
+        c = FakeClient({"text": "Sentate.", "segments": [seg("Sentate.", logprob=-0.3, no_speech=0.13)]})
+        self.assertEqual(self.make(c).transcribe(AUDIO)[0], "Sentate.")
+
     def test_server_down_backs_off_and_falls_back(self):
         c = FakeClient(fail=True)
         t = ServerTranscriber(urls=("http://a:8100",), client=c, fallback=True)
