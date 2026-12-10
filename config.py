@@ -208,26 +208,23 @@ PRE_SPEECH_PADDING_MS = int(_env_float("PRE_SPEECH_PADDING_MS", 350))
 # frena el filtro de confianza de arriba.
 MIN_UTTERANCE_MS = int(_env_float("MIN_UTTERANCE_MS", 300))
 
-# --- Foco del micrófono: rechazo de campo lejano -------------------------------
-# El mic es omnidireccional: sin filtro, una charla del otro lado de la sala
-# entra al VAD y Whisper la transcribe (o directamente alucina). El criterio es
-# de ENERGÍA — quien le habla al robot de cerca llega mucho más fuerte que el
-# fondo — y se aplica en dos puntos: al abrir la utterance (frame a frame) y al
-# cerrarla (sobre el nivel real de toda la utterance).
+# --- Umbrales de nivel (rechazo de campo lejano) -------------------------------
+# Desde la fase 3 del plan de escucha a distancia (2026-12-09) el mic de
+# conferencias (modo normal) NO filtra por volumen: decide Silero (voz sí/no).
+# Los umbrales cortaban justo lo que se quiere (que lo llamen de lejos) y, según
+# la fase 0, sacarlos sólo suma ~9 % de frases. Dormido sólo pasa lo que nombra
+# a RAI; despierto, si la frase era para el robot lo juzga el LLM (`addressed`,
+# fase 4). Se pueden volver a prender por .env (avisa al arrancar).
 #
 # Piso absoluto para abrir una utterance (audio normalizado [-1, 1]).
 # (Éste y los tres siguientes van por modo de mic: en modo array se leen con
-# sufijo _ARRAY, ver MIC_MODE.)
-RMS_THRESHOLD = _env_mic_float("RMS_THRESHOLD", 0.02, 0.025)
-# Knob PRINCIPAL: nivel que la utterance tiene que alcanzar (percentil 90 de
-# sus frames de voz) para contar como "de cerca". Subilo si sigue entrando
-# gente de lejos; bajalo si el robot te ignora a vos.
-# Calibralo con `python mic_level.py` (imprime p10/p90 y un valor sugerido).
-NEAR_RMS_THRESHOLD = _env_mic_float("NEAR_RMS_THRESHOLD", 0.055, 0.025)
-# Además del umbral absoluto: la voz tiene que estar este factor por encima del
-# piso de ruido medido en vivo (el murmullo de fondo sube ese piso, así que en
-# una sala ruidosa el filtro se endurece solo).
-NEAR_SNR_RATIO = _env_mic_float("NEAR_SNR_RATIO", 3.0, 1.0)
+# sufijo _ARRAY, ver MIC_MODE; el array conserva sus valores.)
+RMS_THRESHOLD = _env_mic_float("RMS_THRESHOLD", 0.0, 0.025)
+# Nivel que la utterance tiene que alcanzar (percentil 90 de sus frames de voz)
+# para contar como "de cerca". Antes era el knob principal (0.055).
+NEAR_RMS_THRESHOLD = _env_mic_float("NEAR_RMS_THRESHOLD", 0.0, 0.025)
+# Factor por encima del piso de ruido medido en vivo (antes 3; en la Pi, 1.2).
+NEAR_SNR_RATIO = _env_mic_float("NEAR_SNR_RATIO", 0.0, 1.0)
 # Frames de voz fuerte CONSECUTIVOS para abrir una utterance (30 ms c/u): evita
 # que un golpe o una sílaba lejana abran la ventana.
 ONSET_SPEECH_FRAMES = int(_env_float("ONSET_SPEECH_FRAMES", 3))
@@ -459,6 +456,11 @@ _GONE = [k for k in os.environ if k.startswith(("SPEAKER_", "MIX_TRIM_", "ATTENT
 if _GONE:
     warn("CONFIG", f"ya no se usan (se sacó la huella de voz y la atención por nivel): "
          f"{', '.join(sorted(_GONE))}")
+_LEVEL_KNOBS = [k for k in ("RMS_THRESHOLD", "NEAR_RMS_THRESHOLD", "NEAR_SNR_RATIO")
+                if MIC_MODE == "normal" and os.getenv(k, "").strip() and _env_float(k, 0.0) > 0]
+if _LEVEL_KNOBS:
+    warn("CONFIG", f"el .env vuelve a filtrar por volumen ({', '.join(_LEVEL_KNOBS)}): desde "
+         f"2026-12-09 el default es 0 (decide Silero); borralos para oír de lejos")
 # --- Mientras el robot habla ----------------------------------------------------
 # "mute": se descarta todo el audio (como siempre).
 # "keyword": se sigue descartando todo, salvo una ORDEN DE CORTE

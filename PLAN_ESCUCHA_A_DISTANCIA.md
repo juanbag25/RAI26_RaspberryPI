@@ -87,14 +87,23 @@ por 0). Si el `.env` de la Pi sigue pisando `SPEAKER_*`, `MIX_TRIM_*` o
 `pi.utterance` pierden `spk_ms`, `spk_wait_ms` y `trimmed` (ver
 `R-AI-026/observability/PERF.md`).
 
-## Fase 3 — Bajar o sacar los umbrales de nivel
+## Fase 3 — Bajar o sacar los umbrales de nivel (hecha 2026-12-09, sin probar en el robot)
 
 Según la fase 0, mover `RMS_THRESHOLD` / `NEAR_RMS_THRESHOLD` /
 `NEAR_SNR_RATIO` hacia 0 y dejar que decida Silero (voz sí/no). Dormido no
 cuesta nada (sólo sirve si nombra a RAI); despierto, lo que entra de más es
 trabajo de la fase 4. Revisar también la ganancia de captura del mic en ALSA.
 
-## Fase 4 — «¿Me hablan?» en el server (frases sin nombre)
+**Hecho:** defaults a 0 en modo normal (la variante «sin umbrales» de la fase
+0; `CONTINUE_LEVEL_RATIO` queda en 0,35). Si el `.env` de la Pi los pisa (hoy
+tiene 0,02 / 0,05 / 1,2), avisa al arrancar: **hay que borrar esas tres
+líneas del `.env` de la Pi** antes de la fase 5. Falta: la ganancia de ALSA
+(`alsamixer`, captura del mic de conferencias) se revisa en la sesión.
+Ojo: hasta que se arregle `no_speech_prob` en el STT del server (otra
+sesión, sólo `llm-server-rai-026/stt/`), el filtro de alucinaciones de la Pi
+sólo usa `avg_logprob` y la lista `STT_HALLUCINATIONS`.
+
+## Fase 4 — «¿Me hablan?» en el server (frases sin nombre) (hecha 2026-12-09, sin probar con el modelo real)
 
 Para lo que llega con la ventana abierta y no nombra a RAI. Señales en
 paralelo, sin sumar latencia en serie: tiempo desde el último turno del
@@ -104,7 +113,33 @@ como señal blanda, y un juicio del LLM **dentro de la misma llamada** (campo
 RAI). Umbral de confianza ajustado con los datos etiquetados. El nombre
 siempre gana (100 %).
 
-## Fase 5 — Grabación a distancia con el robot (~1 h)
+**Hecho (cruza los 3 repos):**
+
+- Pi: el JSON del transcript lleva `called` (nombre en la frase, «oye rai»
+  al principio o la primera frase después de un wake) y `level`. Con
+  `IGNORED` del orquestador la ventana vuelve a la de antes de esa frase
+  (si no, una sala charlando lo tendría despierto para siempre).
+- Orquestador (`feat/mission`): `context.addressing = {called_by_name,
+  since_robot_spoke_s, robot_asked}`; con `called` false el sonido de envío y
+  el «pensando» esperan al evento `addressed` del stream; `ignored` → no dice
+  ni hace nada, no entra al historial, `IGNORED` a la Pi; perf `ignored`.
+- LLM server: `app/addressing.py`. El modelo escribe `"addressed"` primero
+  (antes de `speech`), así se sabe en los primeros tokens; las oraciones se
+  retienen hasta saberlo. Umbral `ADDRESSED_THRESHOLD` 0,5. Sin
+  `context.addressing` (orquestador viejo) no se juzga nada.
+- Señales que quedaron afuera: nivel (va en el JSON pero no al LLM; números
+  crudos no los usa bien) y eco de la voz del robot (la Pi ya mutea mientras
+  habla + `SPEAK_END_TAIL_S`).
+
+Deploy en cualquier orden (cada lado ignora lo que no conoce), pero sólo
+funciona con los tres actualizados.
+
+**Riesgos a mirar en la fase 5:** el umbral 0,5 y la regla del prompt no se
+probaron con gemma4; una frase ajena que llega mientras el LLM piensa la
+respuesta a otra la deja vieja (el robot contesta lo último que oyó) — antes
+el filtro de nivel lo hacía raro, ahora puede pasar más.
+
+## Fase 5 — Grabación a distancia con el robot (~1 h) (lista para correr)
 
 Mide lo que la fase 0 no puede. Con el mic de conferencias, grabando
 (`RECORD_AUDIO=1`, borrar `data/recordings/budget.json` si está lleno):
@@ -118,6 +153,18 @@ Mide lo que la fase 0 no puede. Con el mic de conferencias, grabando
 Métricas: % de llamados tomados por distancia × volumen («distancia máxima
 con ≥ 80 %»), falsas activaciones por hora, error de texto por distancia,
 latencia fin de voz → acción (p50/p90). Se corre antes y después de cada fase.
+
+**Herramienta:** `fase5.py` (95 intentos ≈ 1 h).
+
+1. `python fase5.py guion --md > guion.md` e imprimirlo.
+2. En la Pi: borrar del `.env` `RMS_THRESHOLD`, `NEAR_RMS_THRESHOLD`,
+   `NEAR_SNR_RATIO` (y `SPEAKER_*`/`ATTENTION_*` si quedan); `RECORD_AUDIO=1`;
+   `sudo systemctl restart rai26-stt`; revisar en `journalctl -u rai26-stt`
+   que no haya avisos `CONFIG !`.
+3. En la Pi, por SSH: `.venv/bin/python fase5.py marcar --condicion "…"` y
+   Enter antes de cada frase.
+4. `python fase5.py reporte logs/fase5-….jsonl --detalle` (en la Pi o con
+   `logs/` copiado).
 
 ## Resultados de la fase 0
 

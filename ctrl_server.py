@@ -74,6 +74,11 @@ class SpeakMute:
         with self._lock:
             self._expect = (kind, time.monotonic(), turn)
 
+    def cancel_reply(self) -> None:
+        """El orquestador avisó que no va a contestar (IGNORED)."""
+        with self._lock:
+            self._expect = None
+
     def note_stop(self) -> None:
         """Salió una orden de corte mientras el robot hablaba."""
         with self._lock:

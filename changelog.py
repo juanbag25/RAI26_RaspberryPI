@@ -12,6 +12,16 @@ log (un descarte nuevo, un evento nuevo, un umbral con otro significado).
 
 CHANGES: list[dict] = [
     {
+        "id": "sin-umbrales-me-hablan",
+        "date": "2026-12-09",
+        "what": "Fase 3: en MIC_MODE=normal los umbrales de nivel valen 0 (RMS_THRESHOLD, "
+                "NEAR_RMS_THRESHOLD, NEAR_SNR_RATIO): decide Silero; descartes `lejana/floja` "
+                "sólo si el .env los vuelve a poner. Fase 4: el transcript lleva `called` (la "
+                "frase responde a un llamado por nombre) y `level`; el `stt` y `pi.utterance` "
+                "llevan `called`. Si el LLM juzga que una frase sin llamado no era para el robot, "
+                "el orquestador manda IGNORED: evento `ignored` y la ventana no se estira.",
+    },
+    {
         "id": "sin-huella",
         "date": "2026-12-05",
         "what": "Sin huella de voz (speaker_id/speaker_memory), sin recorte de frases mezcladas "

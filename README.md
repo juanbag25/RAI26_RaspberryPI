@@ -24,6 +24,7 @@ mic → audio_capture / respeaker → vad (+ silero) → wake_spotter / wake_wor
 | `wake_spotter.py`, `wake_word.py` | Wake word por audio (Vosk) o sobre el texto; órdenes de corte y de freno |
 | `wake_clips.py` | Clips de audio de wakes y frases dormido para ajustar el spotter |
 | `replay.py` | Pasa grabaciones por el VAD/spotter de la Pi con otras variables (benchmarks) |
+| `fase5.py` | Guion, marcas y reporte de la sesión de grabación a distancia (fase 5 del plan) |
 | `server_transcriber.py`, `groq_transcriber.py`, `transcriber.py` | Backends de STT (`BACKEND`: `server` default, `groq`, `local`) |
 | `ctrl_server.py`, `launch_request.py` | Mute del mic desde el orquestador; «rai, arriba» / «rai, reinicia» |
 | `battery.py`, `mic_level.py`, `calibrate.py` | Alimentación, nivel del mic y calibración |
@@ -178,8 +179,8 @@ Hubo verificación de hablante (TitaNet, `speaker_id.py`), memoria de voces y
 recorte de frases mezcladas (`mix_trim.py`): se sacaron porque con el umbral
 que no cortaba a nadie (0.12) casi no rechazaban y complicaban todo, y al
 robot le habla mucha gente distinta. Quién le habla lo decide el wake por
-nombre (ver «Wake word») y, a futuro, un puntaje en el server
-(`PLAN_ESCUCHA_A_DISTANCIA.md`). `models/nemo_en_titanet_small.onnx` y
+nombre (ver «Wake word») y, para lo que no lo nombra, el LLM («¿me
+hablan?», fase 4 de `PLAN_ESCUCHA_A_DISTANCIA.md`). `models/nemo_en_titanet_small.onnx` y
 `data/speakers/` de la Pi se pueden borrar.
 
 ## 5. Configure the `.env`
@@ -402,6 +403,16 @@ veces más fuerte que el parlante, le manda `stop` al orquestador, que se calla
 voz, subir `SPEAK_BARGE_RATIO` o fijar `DOA_SPEAKER_SECTOR`.
 
 ## Foco del mic (rechazo de campo lejano)
+
+> **Desde 2026-12-09 (fase 3 de `PLAN_ESCUCHA_A_DISTANCIA.md`) este filtro
+> está apagado en modo normal**: `RMS_THRESHOLD`, `NEAR_RMS_THRESHOLD` y
+> `NEAR_SNR_RATIO` valen 0 y decide Silero (voz sí/no), para que lo puedan
+> llamar de lejos. Dormido sólo pasa lo que nombra a RAI; despierto, si la
+> frase no lo llamaba por el nombre, el LLM juzga si era para el robot
+> (`called` en el JSON → `context.addressing` → `ignored`; si no era, el
+> orquestador manda `IGNORED` y esa frase no estira la ventana). Si el `.env`
+> vuelve a poner un umbral, avisa al arrancar. Lo que sigue describe el
+> filtro para quien lo vuelva a prender (y el modo array, que lo conserva).
 
 Este filtro corre siempre, con o sin array (con el ReSpeaker, sobre el nivel
 de los mics crudos). El mic es omnidireccional y webrtcvad sólo sabe decir "esto es voz humana", no

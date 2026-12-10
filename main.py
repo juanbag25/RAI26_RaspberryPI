@@ -229,7 +229,8 @@ class OrchestratorLink:
 
     def send_transcript(self, text: str, stt_confidence: float,
                         pi_latency_s: float | None = None,
-                        turn_id: str | None = None) -> bool:
+                        turn_id: str | None = None, called: bool | None = None,
+                        level: float | None = None) -> bool:
         """Envuelve una transcripción (texto + confianza del STT) en JSON. Los
         eventos de wake (`ORCH_EVENT_PREFIX`) NO pasan por acá: siguen yendo
         como string plano, que es como el orquestador los distingue de una
@@ -241,9 +242,18 @@ class OrchestratorLink:
 
         `turn_id`: id del turno para las métricas de los tres equipos (lo
         sigue el orquestador y el LLM server, ver rai_perf.py); si no viene se
-        crea uno."""
+        crea uno.
+
+        `called`: la frase responde a un llamado por nombre (wake), así que es
+        para el robot sin dudas; si es False, el LLM juzga si le hablaban a él
+        (fase 4 del plan de escucha a distancia). `level`: p90 RMS de la frase
+        (sólo para el log del orquestador)."""
         turn_id = turn_id or rai_perf.new_turn_id()
         payload = {"text": text, "stt_confidence": stt_confidence, "turn_id": turn_id}
+        if called is not None:
+            payload["called"] = bool(called)
+        if level is not None:
+            payload["level"] = round(float(level), 5)
         if pi_latency_s is not None:
             payload["pi_latency_s"] = round(pi_latency_s, 3)
         if self.send(json.dumps(payload)):
@@ -408,14 +418,22 @@ def transcribe_worker(
         if not payload:
             return "filtrada_wake"
         rec["sent_text"] = payload
+        # ¿Responde a un llamado? (nombre en esta frase, «oye rai» al
+        # principio o el wake de antes): el LLM lo toma como 100 % para él.
+        called = wake.take_called() or wake_prefix or wake.says_name(text)
+        rec["called"] = called
         pi_latency_s = time.monotonic() - queued_at
         rec["pi_latency_s"] = round(pi_latency_s, 3)
         t_send = time.monotonic()
         sent = orchestrator.send_transcript(payload, stt_confidence, pi_latency_s,
-                                            turn_id=rec["turn"])
+                                            turn_id=rec["turn"], called=called, level=level)
         rec["send_s"] = round(time.monotonic() - t_send, 3)
         if sent:
             counters.sent += 1
+            if not called:
+                # Si el LLM dice que no era para él (IGNORED), la ventana
+                # vuelve a la de antes de esta frase.
+                wake.judged_sent(window_before)
             # No dormirse mientras el robot piensa la respuesta.
             wake.await_reply()
             return "enviada"
@@ -478,7 +496,7 @@ def perf_utterance(outcome: str, rec: dict, queued_at: float) -> None:
          send_ms=rai_perf.to_ms(rec.get("send_s")), conf=rec.get("conf"),
          logprob_min=rec.get("logprob_min"), no_speech_max=rec.get("no_speech_max"),
          segs_drop=rec.get("segs_drop"), awake=rec.get("awake"), wake_prefix=rec.get("wake_prefix"),
-         asleep=rec.get("asleep"), chars=None if sent_text is None else len(sent_text))
+         asleep=rec.get("asleep"), called=rec.get("called"), chars=None if sent_text is None else len(sent_text))
 
 
 # Cada cuánto el emisor de eventos mira si se durmió (eso es tiempo que pasa,
@@ -912,11 +930,22 @@ def main() -> None:
         info("WAKE", "«silencio»: me duermo hasta el próximo «oye rai»")
         event("silence", was_awake=was_awake)
 
+    def on_ignored() -> None:
+        # El LLM juzgó que la última frase sin llamado no era para el robot
+        # (fase 4 del plan de escucha a distancia): no habla, y esa charla no
+        # estira la ventana de despierto.
+        mute.cancel_reply()
+        restored = wake.ignored()
+        dim("WAKE", "el LLM dice que esa frase no era para mí"
+            + (": la ventana no se estira" if restored else ""))
+        event("ignored", awake=wake.is_awake())
+
     start_in_background(CTRL_PORT, mute, handlers={"ORCH_READY": launch.ready,
                                                    "LAUNCH_FAILED": launch.failed,
                                                    "BUSY_START": lambda: on_busy(True),
                                                    "BUSY_END": lambda: on_busy(False),
-                                                   "SLEEP": on_silence})
+                                                   "SLEEP": on_silence,
+                                                   "IGNORED": on_ignored})
     orchestrator.on_reply_expected = mute.expect_reply
     dim("CTRL", f"espero SPEAK_START/SPEAK_END del orquestador en :{CTRL_PORT}")
 

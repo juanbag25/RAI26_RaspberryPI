@@ -176,6 +176,8 @@ class FakeWake:
     def await_reply(self): pass
     def strip_wake(self, text): return text
     def says_name(self, _text): return False
+    def take_called(self): return False
+    def judged_sent(self, _deadline): pass
 
 
 class FakeClips:
@@ -223,6 +225,8 @@ class TranscribeWorkerTest(LogDirTestCase):
         self.assertRegex(turn, r"^[0-9a-f]{10}$")
         self.assertEqual(payload["text"], "decime la hora")
         self.assertIn("pi_latency_s", payload)
+        self.assertIs(payload["called"], False)  # sin llamado: lo juzga el LLM
+        self.assertEqual(payload["level"], 0.05)
         self.assertEqual(self.expected, [("texto", turn)])
 
         [rec] = self.perf_records("pi.utterance")
@@ -258,10 +262,35 @@ class TranscribeWorkerTest(LogDirTestCase):
         self.run_worker("RAI, sentate.", wake=wake, asleep=True)
         payload = json.loads(self.orch.messages.get(timeout=3))
         self.assertEqual(payload["text"], "sentate.")
+        self.assertIs(payload["called"], True)  # lo llamó: 100 % para él
         self.assertTrue(wake.is_awake())
         self.assertEqual(self.transcriber.fallback, [False])  # dormido no usa Groq
         [rec] = self.perf_records("pi.utterance")
         self.assertEqual(rec["outcome"], "enviada")
+
+    def test_only_the_first_phrase_after_a_wake_is_called(self) -> None:
+        from wake_word import WakeWord
+        wake = WakeWord()
+        wake.wake_from_audio(announce=False)  # «oye rai» del spotter
+        self.assertTrue(wake.take_called())
+        self.assertFalse(wake.take_called())
+        wake.wake_from_audio(announce=False)
+        wake.sleep()
+        self.assertFalse(wake.take_called())
+
+    def test_ignored_phrase_does_not_stretch_the_window(self) -> None:
+        from wake_word import WakeWord
+        wake = WakeWord()
+        wake.wake_from_audio(announce=False)
+        before = wake.window_deadline()
+        self.assertTrue(wake.take_called())
+        wake.filter("y después fuimos al cine")  # sigue la charla: +ventana
+        wake.judged_sent(before)
+        wake.await_reply()
+        self.assertGreater(wake.window_deadline(), before)
+        self.assertTrue(wake.ignored())
+        self.assertEqual(wake.window_deadline(), before)
+        self.assertFalse(wake.ignored())  # una sola vez
 
     def test_asleep_mention_is_not_sent(self) -> None:
         wake = self.asleep_wake()

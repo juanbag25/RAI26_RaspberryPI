@@ -102,6 +102,13 @@ class WakeWord:
         self._wake_seq = 0
         # Todos los wakes, anunciados o no (main.py: ¿esta frase despertó?).
         self._wakes = 0
+        # Hubo un wake y todavía no salió ninguna frase: la próxima es la
+        # respuesta a ese llamado (main.py la manda con `called`, ver
+        # take_called).
+        self._called = False
+        # Ventana de antes de la última frase mandada sin llamado: si el LLM
+        # dice que no era para el robot (IGNORED), se vuelve a ella.
+        self._judged_before: float | None = None
         # Se llama (fuera del lock) cada vez que sube `wake_seq`: main.py
         # despierta al emisor de eventos para que el «Sí, dime» salga ya.
         self.on_announce = None
@@ -206,6 +213,8 @@ class WakeWord:
         with self._lock:
             self._awake_until = time.monotonic() + WAKE_WINDOW_S
             self._wakes += 1
+            self._called = True
+            self._judged_before = None  # un llamado nuevo no se deshace
             if announce:
                 self._wake_seq += 1
         if announce:
@@ -218,6 +227,33 @@ class WakeWord:
     def wake_count(self) -> int:
         with self._lock:
             return self._wakes
+
+    def take_called(self) -> bool:
+        """¿La frase que se va a mandar responde a un llamado? True si hubo un
+        wake (spotter, nombre en el texto o arranque del stack) desde la
+        última frase enviada; la consume. El orquestador se lo pasa al LLM:
+        lo que viene de un llamado es 100 % para el robot (fase 1 del plan de
+        escucha a distancia) y no se juzga si era para él (fase 4)."""
+        with self._lock:
+            called, self._called = self._called, False
+            return called
+
+    def judged_sent(self, deadline: float) -> None:
+        """Se mandó una frase sin llamado (la juzga el LLM, fase 4);
+        `deadline`: la ventana de antes de esa frase (window_deadline)."""
+        with self._lock:
+            self._judged_before = deadline
+
+    def ignored(self) -> bool:
+        """El orquestador avisó IGNORED: la última frase sin llamado era charla
+        ajena. No cuenta como conversación: la ventana vuelve a la de antes
+        (si no, una sala charlando lo tendría despierto para siempre)."""
+        with self._lock:
+            deadline, self._judged_before = self._judged_before, None
+            if deadline is None:
+                return False
+            self._awake_until = min(self._awake_until, deadline)
+            return True
 
     def wake_from_audio(self, *, announce: bool = True) -> None:
         """El spotter de audio (wake_spotter.py) reconoció la frase de wake.
@@ -238,6 +274,8 @@ class WakeWord:
     def sleep(self) -> None:
         with self._lock:
             self._awake_until = 0.0
+            self._called = False
+            self._judged_before = None
             self._pauses.clear()
 
     # -- filtro ---------------------------------------------------------------
